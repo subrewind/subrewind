@@ -1,0 +1,38 @@
+# 开发环境数据与日志（dev 态在源码内，绝不入库）
+data/
+logs/
+
+# 编译产物（cmd/ 下每个子命令都会在仓库根目录落一个同名二进制）
+/subrewind
+/importcaptures
+*.exe
+*.test
+*.out
+
+# 网页端构建产物（由 subrewind-web 构建后注入）
+web/
+
+# 密钥（任何情况下都不入库）
+*.pem
+*.p12
+secrets/
+
+# macOS
+.DS_Store
+
+# 本机残留与个人本地指令
+.err
+CLAUDE.local.md
+
+# 覆盖率
+*.out
+coverage/
+
+# 语言服务（Python/spaCy）：venv 与模型 wheel 不入库，
+# 依赖锁定在 internal/languageservice/requirements.lock 与 MODEL.md
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.whl
+build/
