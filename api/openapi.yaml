@@ -1,0 +1,587 @@
+openapi: 3.1.0
+
+info:
+  title: SubRewind API
+  version: 1.0.0
+  description: The one and only interface definition between the SubRewind server and every client (the single source of truth).
+  license:
+    name: AGPL-3.0-only
+
+servers:
+  - url: /api/v1
+
+security:
+  - bearerAuth: []
+  - cookieAuth: []
+
+tags:
+  - name: system
+  - name: identity
+  - name: settings
+  - name: themes
+  - name: grammar
+  - name: tts
+
+paths:
+  /system-info:
+    get:
+      tags: [system]
+      summary: Handshake and capability declaration
+      security: []
+      responses:
+        '200':
+          description: Server information
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SystemInfo' }
+
+  /openapi.yaml:
+    get:
+      tags: [system]
+      summary: This contract file itself
+      security: []
+      responses:
+        '200':
+          description: The OpenAPI document
+          content:
+            application/yaml:
+              schema: { type: string }
+
+  /users:
+    post:
+      tags: [identity]
+      summary: First-time account creation (only while the system has no user yet)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateUserRequest' }
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /users/me:
+    get:
+      tags: [identity]
+      summary: The current user (doubles as a login-state check)
+      responses:
+        '200':
+          description: The current user
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [identity]
+      summary: Change password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdatePasswordRequest' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/User' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /tokens:
+    post:
+      tags: [identity]
+      summary: Exchange username and password for a token
+      description: |
+        On success the response carries both a JSON token and an HttpOnly Cookie (`sr_token`;
+        `SameSite=Strict`; `Path=/api`; `Secure` depends on the deployment configuration).
+        The server keeps no login sessions.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateTokenRequest' }
+      responses:
+        '200':
+          description: The token
+          headers:
+            Set-Cookie:
+              description: The token as an HttpOnly Cookie
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    delete:
+      tags: [identity]
+      summary: Sign out on all devices
+      description: |
+        Bumps the user's token revocation watermark and clears the Cookie, invalidating every
+        token issued so far immediately. There is no "sign out only on this device" operation —
+        without sessions the server cannot tell devices apart; signing out on one client is done
+        by that client discarding its local token.
+      responses:
+        '204': { description: Signed out }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /settings:
+    get:
+      tags: [settings]
+      summary: Read the cross-client settings
+      responses:
+        '200':
+          description: The settings
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    patch:
+      tags: [settings]
+      summary: Update the cross-client settings
+      description: Only registered keys are accepted; unregistered keys get a 422. Client-side preferences such as keyboard shortcuts do not live on the server.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SettingsPatch' }
+      responses:
+        '200':
+          description: The full settings after the patch
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Settings' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /themes:
+    get:
+      tags: [themes]
+      summary: List the current user's appearance themes
+      description: |
+        Both the built-in themes shipped with the server (`builtin: true`) and all of the user's
+        custom themes are listed here, in creation order (built-ins first). The response carries
+        no "currently selected" information; theme selection is recorded by each client on its own.
+      responses:
+        '200':
+          description: All of the user's themes (built-ins first, in creation order)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ThemeList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [themes]
+      summary: Create an appearance theme
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateThemeRequest' }
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Theme' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409':
+          description: A theme with the same name already exists for this user (case-insensitive, including built-in theme names); error code `conflict`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /themes/{themeId}:
+    parameters:
+      - $ref: '#/components/parameters/ThemeId'
+    patch:
+      tags: [themes]
+      summary: Update an appearance theme (name / mode / color tokens)
+      description: Only fields present in the request are applied; when `tokens` is present it replaces the whole set — no per-key merging.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ThemePatch' }
+      responses:
+        '200':
+          description: The updated theme
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Theme' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Renamed to a name that already exists; error code `conflict`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+    delete:
+      tags: [themes]
+      summary: Delete an appearance theme
+      description: |
+        Idempotent: a missing theme still yields 204 (clicking delete twice, or two clients
+        deleting it once each, never errors). If a client currently has it selected, that client
+        falls back to its default theme on its own — which theme is selected is a client-local
+        preference the server knows nothing about and does not need to touch.
+      responses:
+        '204': { description: Deleted (or never existed) }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403':
+          description: The target is a built-in theme (read-only); error code `forbidden`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /grammar/parse:
+    post:
+      tags: [grammar]
+      summary: Parse an English sentence (POS + dependency tree)
+      description: Punctuation is returned as tokens too.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GrammarParseRequest' }
+      responses:
+        '200':
+          description: The parse result
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GrammarParseResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '503':
+          description: The language service is unavailable; error code `language_service_unavailable`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /tts/speech:
+    post:
+      tags: [tts]
+      summary: Synthesize an English speech clip
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TTSSpeechRequest' }
+      responses:
+        '200':
+          description: The spoken audio (RIFF/WAVE; sample rate and channel count depend on the configured upstream TTS service)
+          headers:
+            X-TTS-Cached:
+              schema: { type: boolean }
+              description: Whether the server-side cache was hit
+          content:
+            audio/wav:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '422':
+          description: "`tts.url` is not configured (error code `tts_not_configured`) or request validation failed"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502':
+          description: The upstream TTS service returned an error; error code `tts_upstream_error`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '504':
+          description: The upstream TTS service timed out; error code `tts_upstream_timeout`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Used by the desktop app and the browser extension. Token lifetime and reissue cadence are
+        decided by server configuration; clients must not hardcode any day counts. When a token
+        has gone stale, the server returns a fresh one in the `X-SubRewind-Token` response header
+        (error responses included): clients should swap whenever the header is present, regardless
+        of whether the request succeeded; its absence means no reissue is due — no proactive
+        refresh is needed.
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: sr_token
+      description: |
+        Used by the web client (same-origin HttpOnly Cookie). Token lifetime and reissue rules are
+        the same as `bearerAuth`; on reissue the server rewrites the Cookie as well (`Set-Cookie`)
+        — page scripts need not take part and cannot read the token anyway.
+
+  parameters:
+    ThemeId:
+      name: themeId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+
+  responses:
+    Unauthorized:
+      description: Not authenticated, or the credentials are no longer valid
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: Authenticated, but the operation is not allowed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: The resource does not exist
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Conflicts with the current state
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    UnprocessableEntity:
+      description: Semantic validation failed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code: { type: string, description: "Machine-readable error code, snake_case" }
+        message: { type: string, description: "User-facing explanation" }
+
+    SystemInfo:
+      type: object
+      required: [contractVersion, serverVersion, userBootstrapped, languages]
+      properties:
+        contractVersion: { type: string, example: 1.0.0, description: "This contract's info.version; a different major version means incompatible" }
+        serverVersion: { type: string, example: 0.1.0 }
+        userBootstrapped:
+          type: boolean
+          description: Whether a user already exists (when false, the web client shows the first-time account creation flow)
+        languages:
+          type: array
+          description: Languages the server supports (models loaded by the language service)
+          items: { type: string, example: en }
+
+    User:
+      type: object
+      required: [id, username, createdAt]
+      properties:
+        id: { type: integer, format: int64 }
+        username: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    CreateUserRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string, minLength: 1, maxLength: 64 }
+        password: { type: string, minLength: 8, maxLength: 256 }
+
+    UpdatePasswordRequest:
+      type: object
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword: { type: string }
+        newPassword: { type: string, minLength: 8, maxLength: 256 }
+
+    CreateTokenRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username: { type: string }
+        password: { type: string }
+
+    TokenResponse:
+      type: object
+      required: [accessToken, tokenType, expiresAt]
+      properties:
+        accessToken: { type: string }
+        tokenType: { type: string, enum: [Bearer] }
+        expiresAt: { type: string, format: date-time }
+
+    Settings:
+      type: object
+      required: [targetLanguage, tts]
+      properties:
+        targetLanguage: { type: string, example: en, description: Target learning language; only en is supported for now }
+        tts:
+          type: object
+          required: [url, cacheMaxMB]
+          properties:
+            url:
+              type: string
+              description: Kokoro service base URL (without /v1/audio/speech)
+              example: https://api.kokoro.com
+            cacheMaxMB:
+              type: integer
+              description: Audio cache size cap in MB; 0 = no caching
+              example: 1024
+
+    SettingsPatch:
+      type: object
+      description: Submit only the fields being changed; all three keys are optional, and omitted ones keep their current value
+      properties:
+        targetLanguage: { type: string, enum: [en] }
+        tts:
+          type: object
+          properties:
+            url: { type: string, description: 'An http(s) URL or an empty string' }
+            cacheMaxMB: { type: integer, description: '0–10240' }
+
+    GrammarParseRequest:
+      type: object
+      required: [sentence]
+      properties:
+        sentence:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: One English sentence (counted in characters; leading/trailing whitespace is trimmed)
+
+    GrammarToken:
+      type: object
+      required: [i, text, lemma, pos, tag, dep, head, isRoot, morph]
+      properties:
+        i: { type: integer, description: "Index within the sentence, starting at 0" }
+        text: { type: string }
+        lemma: { type: string, description: Base form }
+        pos: { type: string, description: "Coarse-grained part of speech (Universal POS: NOUN / VERB / DET …)" }
+        tag: { type: string, description: "Fine-grained part of speech (Penn Treebank: NN / VBZ / DT …)" }
+        dep: { type: string, description: "Dependency relation label (UD canonical: nsubj / obj / aux:pass …); the root's label is ROOT" }
+        head: { type: integer, description: "The i of the governing word; the root's head points at itself" }
+        isRoot: { type: boolean }
+        morph: { type: string, description: "Morphological features (Tense=Past|Number=Sing); may be empty" }
+
+    Dependency:
+      type: object
+      required: [from, to, label]
+      properties:
+        from: { type: integer, description: "The i of the governing word" }
+        to: { type: integer, description: "The i of the dependent word" }
+        label: { type: string, description: "Dependency relation label (same as the dependent token's dep)" }
+
+    GrammarParseResult:
+      type: object
+      required: [tokens, dependencies]
+      properties:
+        tokens:
+          type: array
+          items: { $ref: '#/components/schemas/GrammarToken' }
+        dependencies:
+          type: array
+          items: { $ref: '#/components/schemas/Dependency' }
+
+    TTSSpeechRequest:
+      type: object
+      required: [text]
+      properties:
+        text:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: The text to be spoken
+        speed:
+          type: number
+          minimum: 0.5
+          maximum: 2
+          description: Defaults to 1
+        voice:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Za-z0-9_-]+$'
+
+    # Appearance themes: a set of color tokens. Keys are CSS custom property names (they start
+    # with --, hence the quotes in YAML). Values accept only 6-digit hex in lowercase — no hex8 /
+    # rgb() / free-form text: these values are written verbatim into page styles, and a single }
+    # would be enough to escape the declaration block. Where transparency is needed (borders, the
+    # various *-soft tints) clients derive it from the base color with color-mix; it never enters
+    # the theme.
+    # Only independently variable colors are accepted: keys whose value is always identical within
+    # a theme (popover==card, secondary/accent==muted, every *-foreground==foreground,
+    # primary-foreground==background) and the gray text color (muted-foreground) are not part of
+    # the contract; the web client derives them from the base colors.
+    ThemeTokens:
+      type: object
+      additionalProperties: false
+      required:
+        - '--background'
+        - '--foreground'
+        - '--card'
+        - '--primary'
+        - '--destructive'
+        - '--brand'
+        - '--active'
+        - '--success'
+        - '--warning'
+        - '--info'
+      properties:
+        '--background': { type: string, pattern: '^#[0-9a-f]{6}$', description: Page background }
+        '--foreground': { type: string, pattern: '^#[0-9a-f]{6}$', description: Body text }
+        '--card': { type: string, pattern: '^#[0-9a-f]{6}$', description: Card / sidebar background }
+        '--primary': { type: string, pattern: '^#[0-9a-f]{6}$', description: Primary action color (buttons / focus ring) }
+        '--destructive': { type: string, pattern: '^#[0-9a-f]{6}$', description: Danger / failure }
+        '--brand': { type: string, pattern: '^#[0-9a-f]{6}$', description: "Brand color: product-semantic spots where the hit highlight is in the same family as primary" }
+        '--active': { type: string, pattern: '^#[0-9a-f]{6}$', description: Base color of the selected-item background; independent of hit highlighting }
+        '--success': { type: string, pattern: '^#[0-9a-f]{6}$', description: Success / running }
+        '--warning': { type: string, pattern: '^#[0-9a-f]{6}$', description: Warning / cancelled }
+        '--info': { type: string, pattern: '^#[0-9a-f]{6}$', description: Info / queued }
+
+    Theme:
+      type: object
+      required: [id, name, mode, tokens, builtin, createdAt, updatedAt]
+      properties:
+        id: { type: integer, format: int64 }
+        name: { type: string, minLength: 1, maxLength: 30, description: "The name the user gave the theme (unique per user, case-insensitive); display-only — never an identifier clients match themes by" }
+        mode:
+          type: string
+          enum: [light, dark]
+          description: Light or dark mode. Decides native control appearance and whether clients' dark variants take effect — a colorful theme on a dark background must be marked dark
+        tokens: { $ref: '#/components/schemas/ThemeTokens' }
+        builtin:
+          type: boolean
+          description: "Whether this is a built-in theme shipped with the server. Built-ins are read-only: renaming / recoloring / deleting are all rejected with 403; the web client always saves edits to a built-in as a new theme"
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    CreateThemeRequest:
+      type: object
+      required: [name, mode, tokens]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 30 }
+        mode: { type: string, enum: [light, dark] }
+        tokens: { $ref: '#/components/schemas/ThemeTokens' }
+
+    ThemePatch:
+      type: object
+      description: All three fields are optional; when `tokens` is present it replaces the whole set
+      properties:
+        name: { type: string, minLength: 1, maxLength: 30 }
+        mode: { type: string, enum: [light, dark] }
+        tokens: { $ref: '#/components/schemas/ThemeTokens' }
+
+    ThemeList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Theme' }

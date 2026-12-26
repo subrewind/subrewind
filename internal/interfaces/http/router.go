@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package httpx
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/subrewind/subrewind/internal/application"
+)
+
+// Server aggregates all handlers and routing.
+type Server struct {
+	app      *application.App
+	auth     *Authenticator
+	cors     *cors // nil = cross-origin disabled (empty corsOrigins)
+	docsHTML string
+	router   chi.Router // for test injection
+}
+
+// NewServer builds a Server. The OpenAPI contract is embedded into the binary by
+// the api package and is not injected as a parameter. corsOrigins is the
+// whitelist of web client origins allowed to call cross-origin
+// (SUBREWIND_CORS_ORIGINS); empty disables CORS.
+func NewServer(app *application.App, auth *Authenticator, corsOrigins []string) *Server {
+	return &Server{app: app, auth: auth, cors: newCORS(corsOrigins)}
+}
+
+// Register registers every route (all contract paths plus /api/docs).
+//
+// Register only orchestrates auth grouping and mounting. The route entries of
+// each domain live in the mountXxx functions of the corresponding handler files
+// (mountIdentity / mountSettings / mountThemes / mountGrammar / mountTTS); new
+// routes are added there, not here.
+//
+// The three auth surfaces are separate chi subrouters:
+//   - root: fully anonymous (openapi.yaml, docs);
+//   - public: optional auth — no token passes, and a broken token also passes with
+//     owner=0 (the login page must open). Only system-info uses it today; it
+//     returns no owner-scoped fields. Contract security: [] means "not enforced";
+//   - authed: mandatory auth. CSRF checks for cookie-channel writes happen inside
+//     the middleware, decided by method.
+//
+// The CORS middleware, when enabled, sits outermost, ahead of all auth:
+// preflight OPTIONS carries no credentials and must not be blocked by auth.
+func (s *Server) Register(r chi.Router) {
+	if s.cors.enabled() {
+		r.Use(s.cors.handle)
+	}
+
+	r.Group(func(root chi.Router) {
+		root.Get("/api/v1/openapi.yaml", s.handleOpenAPI)
+		root.Get("/api/docs", s.handleDocs)
+	})
+
+	r.Group(func(pub chi.Router) {
+		pub.Use(s.auth.Public())
+		pub.Get("/api/v1/system-info", s.handleSystemInfo)
+	})
+
+	r.Route("/api/v1", func(api chi.Router) {
+		// The authed group is registered first (Use must precede routes) and each
+		// domain mounts into it. The anonymous identity entries (signup / login) hang
+		// directly off api; see mountIdentity.
+		authed := api.Group(func(authed chi.Router) {
+			authed.Use(s.auth.Required())
+			s.mountSettings(authed)
+			s.mountThemes(authed)
+			s.mountGrammar(authed)
+			s.mountTTS(authed)
+		})
+		s.mountIdentity(api, authed)
+	})
+}
+
+func pathID(r *http.Request, name string) int64 {
+	v, err := strconv.ParseInt(chi.URLParam(r, name), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// Routes returns the registered API routes, used for contract consistency
+// checks. They are enumerated from what Register actually registered via
+// chi.Walk — Register is the single source of truth and no second manual list is
+// kept here. Paths are returned contract-relative (the /api/v1 prefix is stripped
+// to align with openapi.yaml's servers.url); /api/docs is a rendered page, not in
+// the contract, and is skipped.
+func (s *Server) Routes() []Route {
+	r := chi.NewRouter()
+	s.Register(r)
+	var out []Route
+	// Walk only returns an error when the callback itself returns a non-nil one,
+	// which never happens here.
+	if err := chi.Walk(r, func(method, routePath string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
+		if routePath == "/api/docs" {
+			return nil
+		}
+		out = append(out, Route{Method: method, Path: strings.TrimPrefix(routePath, "/api/v1")})
+		return nil
+	}); err != nil {
+		return nil
+	}
+	return out
+}
+
+// Route is a single registered route.
+type Route struct {
+	Method string
+	Path   string
+}

@@ -1,0 +1,240 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+// subrewind server entry point: serve (default), migrate, reset-password.
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/subrewind/subrewind/internal/application"
+	"github.com/subrewind/subrewind/internal/config"
+	"github.com/subrewind/subrewind/internal/domain"
+	"github.com/subrewind/subrewind/internal/domain/identity"
+	infauth "github.com/subrewind/subrewind/internal/infrastructure/auth"
+	ls "github.com/subrewind/subrewind/internal/infrastructure/languageservice"
+	infsq "github.com/subrewind/subrewind/internal/infrastructure/sqlite"
+	inftts "github.com/subrewind/subrewind/internal/infrastructure/tts"
+	httpx "github.com/subrewind/subrewind/internal/interfaces/http"
+)
+
+func main() {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "migrate":
+			if err := runMigrate(); err != nil {
+				fmt.Fprintln(os.Stderr, "migrate:", err)
+				os.Exit(1)
+			}
+			return
+		case "reset-password":
+			if err := runResetPassword(os.Args[2:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+				fmt.Fprintln(os.Stderr, "reset-password:", err)
+				os.Exit(1)
+			}
+			return
+		case "serve":
+		default:
+			fmt.Fprintln(os.Stderr, "usage: subrewind [serve|migrate|reset-password <username>]")
+			os.Exit(2)
+		}
+	}
+	if err := runServe(); err != nil {
+		fmt.Fprintln(os.Stderr, "serve:", err)
+		os.Exit(1)
+	}
+}
+
+func runMigrate() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+		return err
+	}
+	db, err := infsq.Open(filepath.Join(cfg.DataDir, "subrewind.db"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	return infsq.Migrate(db)
+}
+
+func runServe() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+
+	logger, logClose, err := setupLogger(cfg)
+	if err != nil {
+		return err
+	}
+	defer logClose()
+
+	for _, sub := range []string{"", "secrets", "logs"} {
+		if err := os.MkdirAll(filepath.Join(cfg.DataDir, sub), 0o755); err != nil {
+			return err
+		}
+	}
+
+	db, err := infsq.Open(filepath.Join(cfg.DataDir, "subrewind.db"))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	if err := infsq.Migrate(db); err != nil {
+		return err
+	}
+
+	// The language service (Python + spaCy subprocess) must not block startup: when it fails
+	// to come up, grammar endpoints answer 503 instead.
+	langSvc := ls.NewManager(cfg.LanguageServicePython, findLanguageServiceScript(), logger)
+	startCtx, startCancel := context.WithTimeout(context.Background(), ls.DefaultStartTimeout)
+	if err := langSvc.Start(startCtx); err != nil {
+		logger.Warn("language service unavailable; grammar parsing will answer 503",
+			"python", cfg.LanguageServicePython, "err", err)
+	} else {
+		logger.Info("language service started", "identity", langSvc.Identity())
+	}
+	startCancel()
+	defer langSvc.Stop()
+
+	secret, err := infauth.LoadOrCreateSecret(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+
+	repos := &application.Repos{
+		Users:    infsq.NewUserRepository(db),
+		Settings: infsq.NewSettingsRepository(db),
+		Themes:   infsq.NewThemeRepository(db),
+		Tx:       infsq.NewTxManager(db),
+	}
+	app := application.NewApp(
+		repos,
+		infauth.NewArgon2Hasher(),
+		infauth.NewJWTIssuer(secret),
+		domain.RealClock(),
+		identity.TokenPolicy{TTL: cfg.TokenTTL, RenewAfter: cfg.TokenRenewAfter},
+	)
+	app.SetLogger(logger)
+	app.SetGrammar(langSvc)
+	app.SetTTS(inftts.NewFileCache(filepath.Join(cfg.DataDir, "tts-cache"), logger))
+
+	authn := httpx.NewAuthenticator(app, cfg.CookieSecure, cfg.TrustedProxies)
+	server := httpx.NewServer(app, authn, cfg.CORSOrigins)
+
+	mux := chi.NewRouter()
+	server.Register(mux)
+
+	httpServer := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           logRequests(logger, mux),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Graceful shutdown: SIGINT/SIGTERM stops accepting connections, then drains in-flight
+	// requests (10s cap). Serve returns as soon as the listener closes, so we also wait for
+	// Shutdown to finish (11s cap) or runServe returns mid-drain. The language service
+	// subprocess is stopped by the deferred langSvc.Stop().
+	listener, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return err
+	}
+	shutdownDone := make(chan struct{})
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		logger.Info("shutting down: stop accepting new connections")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(ctx); err != nil {
+			logger.Warn("graceful shutdown incomplete", "err", err)
+		}
+		close(shutdownDone)
+	}()
+
+	logger.Info("subrewind listening", "addr", cfg.Addr, "dataDir", cfg.DataDir)
+	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
+		return err
+	}
+	select {
+	case <-shutdownDone:
+	case <-time.After(11 * time.Second):
+		logger.Warn("shutdown wait timed out")
+	}
+	return nil
+}
+
+// setupLogger builds the logger: level from SUBREWIND_LOG_LEVEL, and an empty
+// SUBREWIND_LOG_FILE means text on stdout while a non-empty one appends JSON to that file.
+func setupLogger(cfg *config.Config) (*slog.Logger, func(), error) {
+	level := slog.LevelInfo
+	switch cfg.LogLevel {
+	case "debug":
+		level = slog.LevelDebug
+	case "warn":
+		level = slog.LevelWarn
+	case "error":
+		level = slog.LevelError
+	}
+	noop := func() {}
+	if cfg.LogFile == "" {
+		h := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level})
+		return slog.New(h), noop, nil
+	}
+	// The log dir usually does not exist yet on first start.
+	if dir := filepath.Dir(cfg.LogFile); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, noop, fmt.Errorf("create log dir: %w", err)
+		}
+	}
+	f, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return nil, noop, err
+	}
+	h := slog.NewJSONHandler(f, &slog.HandlerOptions{Level: level})
+	return slog.New(h), func() { _ = f.Close() }, nil
+}
+
+func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		next.ServeHTTP(w, r)
+		logger.Debug("http",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"elapsed", time.Since(start).String(),
+		)
+	})
+}
+
+// findLanguageServiceScript locates server.py next to the executable first (deployments ship
+// the script with the binary), falling back to the source-relative path used in dev.
+func findLanguageServiceScript() string {
+	const rel = "internal/languageservice/server.py"
+	if exe, err := os.Executable(); err == nil {
+		cand := filepath.Join(filepath.Dir(exe), "server.py")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
+		}
+	}
+	if _, err := os.Stat(rel); err == nil {
+		abs, _ := filepath.Abs(rel)
+		return abs
+	}
+	return rel
+}

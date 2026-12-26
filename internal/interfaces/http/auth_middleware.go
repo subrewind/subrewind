@@ -1,0 +1,243 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+package httpx
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/subrewind/subrewind/internal/application"
+	"github.com/subrewind/subrewind/internal/domain"
+)
+
+type ctxKey string
+
+const ownerKey ctxKey = "owner"
+
+// Authenticator is the authentication + CSRF middleware. Tokens arrive over two
+// channels, Bearer header and cookie; cookie-channel writes are additionally
+// checked against Sec-Fetch-Site / Origin.
+type Authenticator struct {
+	app            *application.App
+	cookieSecure   string
+	trustedProxies []*net.IPNet
+
+	// beforeRenewHook exists only for tests and is always nil in production (one
+	// nil check of overhead). Its reason for existing: "a logout-everywhere runs
+	// between the token passing verification and the renewal" is a race window
+	// that cannot otherwise be reproduced deterministically, and renewal inside
+	// that window must be a rejection — see
+	// TestLogoutBetweenVerifyAndRenewBlocksRenewal. Never assign it during wiring.
+	beforeRenewHook func(userID int64)
+}
+
+// NewAuthenticator takes cookieSecure as auto/true/false and trustedProxies as a
+// CIDR list; invalid CIDRs are silently ignored.
+func NewAuthenticator(app *application.App, cookieSecure string, trustedProxies []string) *Authenticator {
+	a := &Authenticator{app: app, cookieSecure: cookieSecure}
+	for _, cidr := range trustedProxies {
+		if _, ipnet, err := net.ParseCIDR(cidr); err == nil {
+			a.trustedProxies = append(a.trustedProxies, ipnet)
+		}
+	}
+	return a
+}
+
+// Public returns optional-auth middleware: requests without a token pass with
+// owner=0, requests with one resolve the owner. Used by endpoints such as
+// system-info whose owner-scoped fields degrade based on authentication.
+func (a *Authenticator) Public() func(http.Handler) http.Handler {
+	return a.middleware(true)
+}
+
+// Required returns mandatory-auth middleware: a missing token is a 401.
+func (a *Authenticator) Required() func(http.Handler) http.Handler {
+	return a.middleware(false)
+}
+
+// middleware builds the auth middleware; for the meaning of public see Public.
+func (a *Authenticator) middleware(public bool) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var token string
+			var viaCookie bool
+			if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+				token = strings.TrimPrefix(h, "Bearer ")
+			} else if c, err := r.Cookie("sr_token"); err == nil {
+				token = c.Value
+				viaCookie = true
+			}
+			if token == "" {
+				if public {
+					next.ServeHTTP(w, r)
+					return
+				}
+				writeError(w, domain.ErrUnauthorized)
+				return
+			}
+			userID, issuedAt, err := a.resolveUser(r, token)
+			if err != nil {
+				// A public endpoint carrying an invalid or revoked token is treated as
+				// having no token (owner=0), not as 401. Browsers keep sending the old
+				// cookie to auth-free endpoints such as system-info (the login page needs
+				// its userBootstrapped flag to decide signup vs login); blocking those
+				// endpoints once the token expires would lock the login page shut — a lockout
+				// the user cannot fix from where they are.
+				if public {
+					next.ServeHTTP(w, r)
+					return
+				}
+				writeError(w, err)
+				return
+			}
+			// Cookie-channel writes get a CSRF check.
+			// It must run before renewal: otherwise a rejected request would still have
+			// caused the response to carry a fresh token.
+			if viaCookie && !public && isWriteMethod(r.Method) {
+				if !a.csrfOK(r) {
+					writeError(w, domain.ErrForbidden)
+					return
+				}
+			}
+			if hook := a.beforeRenewHook; hook != nil { // tests only; see the field comment
+				hook(userID)
+			}
+			// Renewal: once the token is old enough for the renewal interval and still
+			// valid, the replacement is returned via a response header. On the cookie
+			// channel page scripts cannot read the token, so the server swaps the cookie
+			// as well. A renewal failure does not affect this request: the old token is
+			// still valid and the next request retries.
+			if renewed, _, rerr := a.app.Users.RenewToken(r.Context(), userID, issuedAt); rerr == nil && renewed != "" {
+				w.Header().Set(TokenRenewedHeader, renewed)
+				if viaCookie {
+					a.SetTokenCookie(w, r, renewed)
+				}
+			}
+			ctx := r.Context()
+			next.ServeHTTP(w, r.WithContext(withOwner(ctx, userID)))
+		})
+	}
+}
+
+func isWriteMethod(m string) bool {
+	switch m {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
+}
+
+// csrfOK checks Sec-Fetch-Site: same-origin (falling back to comparing Origin
+// with Host).
+func (a *Authenticator) csrfOK(r *http.Request) bool {
+	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" {
+		return sfs == "same-origin" || sfs == "same-site" || sfs == "none"
+	}
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	host := r.Host
+	originHost := extractHost(origin)
+	return originHost != "" && strings.EqualFold(originHost, host)
+}
+
+func extractHost(origin string) string {
+	_, host, _ := strings.Cut(origin, "://")
+	if h, _, ok := strings.Cut(host, "/"); ok {
+		return h
+	}
+	return host
+}
+
+// TokenRenewedHeader carries the renewed token; clients receiving it must
+// replace the token they stored. Same-origin deployments read it with no extra
+// configuration; a future cross-origin setup must add it to
+// Access-Control-Expose-Headers.
+const TokenRenewedHeader = "X-SubRewind-Token"
+
+// resolveUser exchanges the token for a user ID (checking the revocation
+// watermark) and also returns the token's issue time so renewal can decide
+// whether to rotate. Only the ID escapes: renewal re-reads the user by ID and the
+// interfaces layer needs no full user object.
+func (a *Authenticator) resolveUser(r *http.Request, token string) (userID int64, issuedAt time.Time, err error) {
+	u, iat, realErr := a.app.Users.VerifyToken(r.Context(), token)
+	if realErr != nil {
+		return 0, time.Time{}, realErr
+	}
+	return u.ID, iat, nil
+}
+
+// SetTokenCookie writes the token cookie: HttpOnly + SameSite=Strict, Secure per
+// configuration. ClearTokenCookie reuses the same attribute set.
+func (a *Authenticator) SetTokenCookie(w http.ResponseWriter, r *http.Request, token string) {
+	secure := a.cookieSecure == "true"
+	if a.cookieSecure == "auto" {
+		secure = a.isTLS(r)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "sr_token",
+		Value:    token,
+		Path:     "/api",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+	})
+}
+
+// ClearTokenCookie invalidates the token cookie (logout).
+func (a *Authenticator) ClearTokenCookie(w http.ResponseWriter, r *http.Request) {
+	secure := a.cookieSecure == "true"
+	if a.cookieSecure == "auto" {
+		secure = a.isTLS(r)
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     "sr_token",
+		Value:    "",
+		Path:     "/api",
+		HttpOnly: true,
+		Secure:   secure,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+}
+
+// isTLS reports whether the request arrived over TLS. Behind a trusted proxy it
+// reads X-Forwarded-Proto.
+func (a *Authenticator) isTLS(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	remote := net.ParseIP(stripPort(r.RemoteAddr))
+	if remote == nil {
+		return false
+	}
+	for _, ipnet := range a.trustedProxies {
+		if ipnet.Contains(remote) {
+			return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		}
+	}
+	return false
+}
+
+func stripPort(addr string) string {
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		return h
+	}
+	return addr
+}
+
+func withOwner(ctx context.Context, id int64) context.Context {
+	return context.WithValue(ctx, ownerKey, id)
+}
+
+// currentOwner reads the owner from the request context, 0 when unauthenticated.
+func currentOwner(r *http.Request) int64 {
+	if v, ok := r.Context().Value(ownerKey).(int64); ok {
+		return v
+	}
+	return 0
+}
