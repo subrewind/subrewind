@@ -18,67 +18,61 @@ func ownerOf(r *http.Request) domain.OwnerID { return domain.OwnerID(currentOwne
 
 // mountSettings wires the settings routes (all on the mandatory-auth surface).
 func (s *Server) mountSettings(authed chi.Router) {
-	authed.Get("/settings", s.handleGetSettings)
-	authed.Patch("/settings", s.handlePatchSettings)
+	authed.Get("/settings", s.wrap(s.handleGetSettings))
+	authed.Patch("/settings", s.wrap(s.handlePatchSettings))
 }
 
-func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error {
 	m, err := s.app.Settings.LoadMap(r.Context(), ownerOf(r))
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeSettings(w, m)
+	return writeSettings(w, m)
 }
 
 // handlePatchSettings flattens the nested request body into key→value pairs
 // before the use case validates it. Only tts is a nested object (the contract's
 // Settings shape); targetLanguage is a top-level string.
-func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) error {
 	var body map[string]json.RawMessage
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeError(w, domain.ErrInvalid)
-		return
+		return domain.ErrInvalid
 	}
 	flat := map[string]string{}
 	for top, raw := range body {
 		if top == "tts" {
 			var sub map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &sub); err != nil {
-				writeError(w, domain.ErrInvalid)
-				return
+				return domain.ErrInvalid
 			}
 			for k, v := range sub {
-				s, err := rawToString(v)
+				val, err := rawToString(v)
 				if err != nil {
-					writeError(w, domain.ErrInvalid)
-					return
+					return domain.ErrInvalid
 				}
-				flat[top+"."+k] = s
+				flat[top+"."+k] = val
 			}
 		} else {
 			v, err := rawToString(raw)
 			if err != nil {
-				writeError(w, domain.ErrInvalid)
-				return
+				return domain.ErrInvalid
 			}
 			flat[top] = v
 		}
 	}
 	m, err := s.app.Settings.Patch(r.Context(), ownerOf(r), flat)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeSettings(w, m)
+	return writeSettings(w, m)
 }
 
 // writeSettings renders the contract's Settings shape, emitting integer keys as
 // integers even though the storage layer keeps everything as strings.
-func writeSettings(w http.ResponseWriter, m map[string]string) {
+func writeSettings(w http.ResponseWriter, m map[string]string) error {
 	get := func(k string) string { return m[k] }
 	cacheMaxMB, _ := strconv.Atoi(get("tts.cacheMaxMB"))
-	writeJSON(w, http.StatusOK, map[string]any{
+	return writeJSON(w, http.StatusOK, map[string]any{
 		"targetLanguage": get("targetLanguage"),
 		"tts": map[string]any{
 			"url":        get("tts.url"),

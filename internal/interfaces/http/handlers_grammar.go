@@ -19,7 +19,7 @@ type parseReq struct {
 
 // mountGrammar wires the grammar parsing route (mandatory-auth surface).
 func (s *Server) mountGrammar(authed chi.Router) {
-	authed.Post("/grammar/parse", s.handleParse)
+	authed.Post("/grammar/parse", s.wrap(s.handleParse))
 }
 
 // handleParse parses one English sentence. The domain type grammar.ParseResult
@@ -29,20 +29,17 @@ func (s *Server) mountGrammar(authed chi.Router) {
 // relaunches it), not a 500 — the user should see "parsing temporarily
 // unavailable" rather than "server error". A nil app.Grammar (a slim wiring
 // without the language service) is treated the same way.
-func (s *Server) handleParse(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleParse(w http.ResponseWriter, r *http.Request) error {
 	var req parseReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, domain.ErrInvalid)
-		return
+		return domain.ErrInvalid
 	}
 	if s.app.Grammar == nil || !s.app.Grammar.Available() {
-		writeError(w, application.ErrLanguageServiceUnavailable)
-		return
+		return application.ErrLanguageServiceUnavailable
 	}
 	res, err := s.app.Grammar.Parse(r.Context(), req.Sentence)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeJSON(w, http.StatusOK, res)
+	return writeJSON(w, http.StatusOK, res)
 }

@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 
@@ -23,7 +25,7 @@ type ErrorBody struct {
 	Message string `json:"message"`
 }
 
-// writeError maps domain / use case errors to a status code and error body.
+// writeError maps a domain / use case error to a status code and error body.
 //
 // Specific errors are matched first (they all specialize the generic domain
 // errors, so errors.Is still matches domain.ErrConflict and friends), then the
@@ -41,7 +43,12 @@ type ErrorBody struct {
 //	domain.ErrUnauthorized        → 401 unauthorized
 //	domain.ErrUnsupported         → 422 unsupported
 //	anything else                 → 500 internal_error
-func writeError(w http.ResponseWriter, err error) {
+//
+// A 500 is also logged with the request that caused it, and its body carries the
+// fixed internalErrorMessage instead of err.Error(): the cause is an internal
+// one (SQL error, nil map, a wrapped path) and would tell the client more about
+// the server than it can act on, so the log is the only place it goes.
+func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	code, status := "internal_error", http.StatusInternalServerError
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
@@ -65,7 +72,17 @@ func writeError(w http.ResponseWriter, err error) {
 	case errors.Is(err, domain.ErrUnsupported):
 		code, status = "unsupported", http.StatusUnprocessableEntity
 	}
-	writeJSON(w, status, ErrorBody{Code: code, Message: err.Error()})
+	message := err.Error()
+	if status == http.StatusInternalServerError {
+		s.errorLogger().Error("http request failed",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"code", code,
+			"err", err,
+		)
+		message = internalErrorMessage
+	}
+	_ = writeJSON(w, status, ErrorBody{Code: code, Message: message})
 }
 
 // isTTSUpstreamTimeout reports a TTS upstream timeout (http.Client.Timeout or a
@@ -97,12 +114,52 @@ func isTTSUpstreamError(err error) bool {
 	return errors.As(err, &uu)
 }
 
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+// errorLogger returns the logger for HTTP-layer events; a Server without one
+// (tests, zero-value wiring) discards them rather than falling back to the
+// default stderr handler, which would flood test output.
+func (s *Server) errorLogger() *slog.Logger {
+	if s == nil || s.logger == nil {
+		return slog.New(slog.DiscardHandler)
+	}
+	return s.logger
 }
 
-func writeNoContent(w http.ResponseWriter) {
+// handlerFunc is a handler that reports failure by returning an error instead of
+// writing the response itself; nil means the response has been written.
+type handlerFunc func(w http.ResponseWriter, r *http.Request) error
+
+// wrap turns a handlerFunc into an http.HandlerFunc (the type chi's route
+// methods take) and is the only place outside the middleware that calls
+// writeError: a handler returns its error and the answer — status, body, the
+// 500 log line — is decided here once, so a handler cannot forget to and cannot
+// get the mapping wrong. Mounted with r.Get(path, s.wrap(s.handleX)).
+func (s *Server) wrap(h handlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if err := h(w, r); err != nil {
+			s.writeError(w, r, err)
+		}
+	}
+}
+
+// writeJSON encodes v before touching w: an unencodable value (a channel, a
+// cyclic structure, NaN in a float field) then still answers 500 through the
+// handler's error instead of a committed 200 with a truncated body. Encoding
+// into a buffer first costs one copy of a body that is small by construction
+// (DTOs), which the TTS audio path does not use.
+func writeJSON(w http.ResponseWriter, status int, v any) error {
+	body, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("encode response: %w", err)
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	// The status is committed; a failed write is the client's connection going
+	// away, which net/http reports in its own way.
+	_, _ = w.Write(append(body, '\n'))
+	return nil
+}
+
+func writeNoContent(w http.ResponseWriter) error {
 	w.WriteHeader(http.StatusNoContent)
+	return nil
 }

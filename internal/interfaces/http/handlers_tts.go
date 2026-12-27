@@ -29,7 +29,7 @@ type speakReq struct {
 
 // mountTTS wires the speech synthesis routes (mandatory-auth surface).
 func (s *Server) mountTTS(authed chi.Router) {
-	authed.Post("/tts/speech", s.handleSpeak)
+	authed.Post("/tts/speech", s.wrap(s.handleSpeak))
 }
 
 // handleSpeak synthesizes speech and returns it as an audio/wav binary body;
@@ -39,21 +39,18 @@ func (s *Server) mountTTS(authed chi.Router) {
 // A nil app.TTS (a slim wiring without TTS) is treated as not configured — the
 // user is directed to the settings page. Error code mapping lives in writeError
 // (tts_not_configured / tts_upstream_error / tts_upstream_timeout).
-func (s *Server) handleSpeak(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSpeak(w http.ResponseWriter, r *http.Request) error {
 	var req speakReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, domain.ErrInvalid)
-		return
+		return domain.ErrInvalid
 	}
 	if s.app.TTS == nil {
-		writeError(w, domaintts.ErrNotConfigured)
-		return
+		return domaintts.ErrNotConfigured
 	}
 	in := application.SpeakInput{Text: req.Text, Speed: req.Speed, Voice: req.Voice}
 	res, err := s.app.TTS.Speak(r.Context(), ownerOf(r), in)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	w.Header().Set("Content-Type", "audio/wav")
 	w.Header().Set("Content-Length", strconv.Itoa(len(res.Audio)))
@@ -61,4 +58,5 @@ func (s *Server) handleSpeak(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-TTS-Cached", strconv.FormatBool(res.Cached))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(res.Audio)
+	return nil
 }

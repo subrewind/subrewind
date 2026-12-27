@@ -52,21 +52,20 @@ type systemInfoDTO struct {
 // mountIdentity wires the identity routes. Account creation and login must stay
 // anonymous; everything else is mounted under authed.
 func (s *Server) mountIdentity(anon, authed chi.Router) {
-	anon.Post("/users", s.handleCreateUser)
-	anon.Post("/tokens", s.handleCreateToken)
+	anon.Post("/users", s.wrap(s.handleCreateUser))
+	anon.Post("/tokens", s.wrap(s.handleCreateToken))
 
-	authed.Get("/users/me", s.handleGetMe)
-	authed.Patch("/users/me", s.handleUpdatePassword)
-	authed.Delete("/tokens", s.handleDeleteTokens)
+	authed.Get("/users/me", s.wrap(s.handleGetMe))
+	authed.Patch("/users/me", s.wrap(s.handleUpdatePassword))
+	authed.Delete("/tokens", s.wrap(s.handleDeleteTokens))
 }
 
-func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) error {
 	info, err := s.app.System.Info(r.Context())
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeJSON(w, http.StatusOK, systemInfoDTO{
+	return writeJSON(w, http.StatusOK, systemInfoDTO{
 		ContractVersion:  info.ContractVersion,
 		ServerVersion:    info.ServerVersion,
 		UserBootstrapped: info.UserBootstrapped,
@@ -109,69 +108,61 @@ redoc{display:block}</style>
 </html>`
 }
 
-func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) error {
 	var req createUserReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, domain.ErrInvalid)
-		return
+		return domain.ErrInvalid
 	}
 	u, err := s.app.Users.Bootstrap(r.Context(), req.Username, req.Password)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeJSON(w, http.StatusCreated, toUserDTO(u))
+	return writeJSON(w, http.StatusCreated, toUserDTO(u))
 }
 
-func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleGetMe(w http.ResponseWriter, r *http.Request) error {
 	u, err := s.app.Users.GetUser(r.Context(), currentOwner(r))
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeJSON(w, http.StatusOK, toUserDTO(u))
+	return writeJSON(w, http.StatusOK, toUserDTO(u))
 }
 
-func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleUpdatePassword(w http.ResponseWriter, r *http.Request) error {
 	var req updatePasswordReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, domain.ErrInvalid)
-		return
+		return domain.ErrInvalid
 	}
 	u, err := s.app.Users.ChangePassword(r.Context(), currentOwner(r), req.CurrentPassword, req.NewPassword)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeJSON(w, http.StatusOK, toUserDTO(u))
+	return writeJSON(w, http.StatusOK, toUserDTO(u))
 }
 
-func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) error {
 	var req createTokenReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, domain.ErrInvalid)
-		return
+		return domain.ErrInvalid
 	}
 	token, exp, err := s.app.Users.IssueToken(r.Context(), req.Username, req.Password)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	s.auth.SetTokenCookie(w, r, token)
-	writeJSON(w, http.StatusOK, tokenResp{
+	return writeJSON(w, http.StatusOK, tokenResp{
 		AccessToken: token,
 		TokenType:   "Bearer",
 		ExpiresAt:   exp.UTC().Format("2006-01-02T15:04:05.000Z"),
 	})
 }
 
-func (s *Server) handleDeleteTokens(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDeleteTokens(w http.ResponseWriter, r *http.Request) error {
 	if err := s.app.Users.RevokeAllTokens(r.Context(), currentOwner(r)); err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	s.auth.ClearTokenCookie(w, r)
-	writeNoContent(w)
+	return writeNoContent(w)
 }
 
 func toUserDTO(u *application.UserView) userDTO {

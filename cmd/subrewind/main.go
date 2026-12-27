@@ -135,13 +135,14 @@ func runServe() error {
 
 	authn := httpx.NewAuthenticator(app, cfg.CookieSecure, cfg.TrustedProxies)
 	server := httpx.NewServer(app, authn, cfg.CORSOrigins)
+	server.SetLogger(logger)
 
 	mux := chi.NewRouter()
 	server.Register(mux)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Addr,
-		Handler:           logRequests(logger, mux),
+		Handler:           server.LogRequests(mux),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -208,18 +209,6 @@ func setupLogger(cfg *config.Config) (*slog.Logger, func(), error) {
 	}
 	h := slog.NewJSONHandler(f, &slog.HandlerOptions{Level: level})
 	return slog.New(h), func() { _ = f.Close() }, nil
-}
-
-func logRequests(logger *slog.Logger, next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		next.ServeHTTP(w, r)
-		logger.Debug("http",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"elapsed", time.Since(start).String(),
-		)
-	})
 }
 
 // findLanguageServiceScript locates server.py next to the executable first (deployments ship

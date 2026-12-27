@@ -4,6 +4,7 @@ package httpx
 
 import (
 	"context"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -24,6 +25,7 @@ type Authenticator struct {
 	app            *application.App
 	cookieSecure   string
 	trustedProxies []*net.IPNet
+	logger         *slog.Logger
 
 	// beforeRenewHook exists only for tests and is always nil in production (one
 	// nil check of overhead). Its reason for existing: "a logout-everywhere runs
@@ -32,6 +34,14 @@ type Authenticator struct {
 	// that window must be a rejection — see
 	// TestLogoutBetweenVerifyAndRenewBlocksRenewal. Never assign it during wiring.
 	beforeRenewHook func(userID int64)
+
+	// writeError answers a rejected request in the contract Error body. It is
+	// Server.writeError, injected by Server.Register: the middleware rejects on
+	// its own (before any handler runs) and has no Server at hand, while the
+	// error→status mapping must stay single-sourced. A nil writeError (the
+	// Authenticator mounted without a Server) falls back to the shared mapping
+	// with no request context to log.
+	writeError func(w http.ResponseWriter, r *http.Request, err error)
 }
 
 // NewAuthenticator takes cookieSecure as auto/true/false and trustedProxies as a
@@ -44,6 +54,24 @@ func NewAuthenticator(app *application.App, cookieSecure string, trustedProxies 
 		}
 	}
 	return a
+}
+
+// setLogger is called by Server.SetLogger; the middleware itself never logs (its
+// rejections are all 4xx), so this only exists to keep the fallback writeError
+// in step with the Server's logger.
+func (a *Authenticator) setLogger(l *slog.Logger) {
+	a.logger = l
+}
+
+// reject writes err for r. With a Server-injected writeError that is the
+// single-sourced mapping; without one (Authenticator used standalone) the same
+// mapping runs with no logger.
+func (a *Authenticator) reject(w http.ResponseWriter, r *http.Request, err error) {
+	if a.writeError != nil {
+		a.writeError(w, r, err)
+		return
+	}
+	(&Server{logger: a.logger}).writeError(w, r, err)
 }
 
 // Public returns optional-auth middleware: requests without a token pass with
@@ -75,7 +103,7 @@ func (a *Authenticator) middleware(public bool) func(http.Handler) http.Handler 
 					next.ServeHTTP(w, r)
 					return
 				}
-				writeError(w, domain.ErrUnauthorized)
+				a.reject(w, r, domain.ErrUnauthorized)
 				return
 			}
 			userID, issuedAt, err := a.resolveUser(r, token)
@@ -90,7 +118,7 @@ func (a *Authenticator) middleware(public bool) func(http.Handler) http.Handler 
 					next.ServeHTTP(w, r)
 					return
 				}
-				writeError(w, err)
+				a.reject(w, r, err)
 				return
 			}
 			// Cookie-channel writes get a CSRF check.
@@ -98,7 +126,7 @@ func (a *Authenticator) middleware(public bool) func(http.Handler) http.Handler 
 			// caused the response to carry a fresh token.
 			if viaCookie && !public && isWriteMethod(r.Method) {
 				if !a.csrfOK(r) {
-					writeError(w, domain.ErrForbidden)
+					a.reject(w, r, domain.ErrForbidden)
 					return
 				}
 			}

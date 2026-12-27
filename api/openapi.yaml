@@ -3,7 +3,12 @@ openapi: 3.1.0
 info:
   title: SubRewind API
   version: 1.0.0
-  description: The one and only interface definition between the SubRewind server and every client (the single source of truth).
+  description: |
+    The one and only interface definition between the SubRewind server and every client (the single source of truth).
+
+    Every error response, including the route-level ones, carries the `Error` body (`{"code","message"}`):
+    a request to a path that is not in this contract answers `404` with code `not_found`;
+    a request whose method is not registered on a contract path answers `405` with code `method_not_allowed`.
   license:
     name: AGPL-3.0-only
 

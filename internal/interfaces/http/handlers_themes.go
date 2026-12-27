@@ -50,10 +50,10 @@ type patchThemeReq struct {
 
 // mountThemes wires the theme routes (all on the mandatory-auth surface).
 func (s *Server) mountThemes(authed chi.Router) {
-	authed.Get("/themes", s.handleListThemes)
-	authed.Post("/themes", s.handleCreateTheme)
-	authed.Patch("/themes/{themeId}", s.handlePatchTheme)
-	authed.Delete("/themes/{themeId}", s.handleDeleteTheme)
+	authed.Get("/themes", s.wrap(s.handleListThemes))
+	authed.Post("/themes", s.wrap(s.handleCreateTheme))
+	authed.Patch("/themes/{themeId}", s.wrap(s.handlePatchTheme))
+	authed.Delete("/themes/{themeId}", s.wrap(s.handleDeleteTheme))
 }
 
 func toThemeDTO(t *theme.Theme) themeDTO {
@@ -65,43 +65,38 @@ func toThemeDTO(t *theme.Theme) themeDTO {
 	}
 }
 
-func (s *Server) handleListThemes(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleListThemes(w http.ResponseWriter, r *http.Request) error {
 	ts, err := s.app.Themes.List(r.Context(), ownerOf(r))
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
 	items := make([]themeDTO, 0, len(ts))
 	for i := range ts {
 		items = append(items, toThemeDTO(&ts[i]))
 	}
-	writeJSON(w, http.StatusOK, themeListDTO{Items: items})
+	return writeJSON(w, http.StatusOK, themeListDTO{Items: items})
 }
 
-func (s *Server) handleCreateTheme(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleCreateTheme(w http.ResponseWriter, r *http.Request) error {
 	var req createThemeReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, domain.ErrInvalid)
-		return
+		return domain.ErrInvalid
 	}
 	t, err := s.app.Themes.Create(r.Context(), ownerOf(r), req.Name, req.Mode, req.Tokens)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeJSON(w, http.StatusCreated, toThemeDTO(t))
+	return writeJSON(w, http.StatusCreated, toThemeDTO(t))
 }
 
-func (s *Server) handlePatchTheme(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePatchTheme(w http.ResponseWriter, r *http.Request) error {
 	id := pathID(r, "themeId")
 	if id <= 0 {
-		writeError(w, domain.ErrNotFound)
-		return
+		return domain.ErrNotFound
 	}
 	var req patchThemeReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, domain.ErrInvalid)
-		return
+		return domain.ErrInvalid
 	}
 	var tokens theme.Tokens
 	if req.Tokens != nil {
@@ -109,21 +104,18 @@ func (s *Server) handlePatchTheme(w http.ResponseWriter, r *http.Request) {
 	}
 	t, err := s.app.Themes.Update(r.Context(), ownerOf(r), id, req.Name, req.Mode, tokens)
 	if err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeJSON(w, http.StatusOK, toThemeDTO(t))
+	return writeJSON(w, http.StatusOK, toThemeDTO(t))
 }
 
-func (s *Server) handleDeleteTheme(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleDeleteTheme(w http.ResponseWriter, r *http.Request) error {
 	id := pathID(r, "themeId")
 	if id <= 0 {
-		writeError(w, domain.ErrNotFound)
-		return
+		return domain.ErrNotFound
 	}
 	if err := s.app.Themes.Delete(r.Context(), ownerOf(r), id); err != nil {
-		writeError(w, err)
-		return
+		return err
 	}
-	writeNoContent(w)
+	return writeNoContent(w)
 }

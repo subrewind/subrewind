@@ -3,6 +3,7 @@
 package httpx
 
 import (
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -19,6 +20,9 @@ type Server struct {
 	cors     *cors // nil = cross-origin disabled (empty corsOrigins)
 	docsHTML string
 	router   chi.Router // for test injection
+	// logger records HTTP-layer events (500s, recovered panics, the access log);
+	// nil discards them, see errorLogger.
+	logger *slog.Logger
 }
 
 // NewServer builds a Server. The OpenAPI contract is embedded into the binary by
@@ -29,12 +33,24 @@ func NewServer(app *application.App, auth *Authenticator, corsOrigins []string) 
 	return &Server{app: app, auth: auth, cors: newCORS(corsOrigins)}
 }
 
+// SetLogger injects the logger for HTTP-layer events (at wiring time, before
+// Serve). A nil or absent logger discards them, so tests and slim wiring stay
+// silent without extra setup.
+func (s *Server) SetLogger(l *slog.Logger) {
+	s.logger = l
+	if s.auth != nil {
+		s.auth.setLogger(l)
+	}
+}
+
 // Register registers every route (all contract paths plus /api/docs).
 //
-// Register only orchestrates auth grouping and mounting. The route entries of
-// each domain live in the mountXxx functions of the corresponding handler files
-// (mountIdentity / mountSettings / mountThemes / mountGrammar / mountTTS); new
-// routes are added there, not here.
+// The route entries of each domain live in the mountXxx functions of the
+// corresponding handler files (mountIdentity / mountSettings / mountThemes /
+// mountGrammar / mountTTS); new routes are added there, not here. Handlers that
+// can fail are handlerFuncs mounted through s.wrap, which answers a returned
+// error via writeError; only handlers that never fail (openapi.yaml, docs) are
+// plain http.HandlerFuncs.
 //
 // The three auth surfaces are separate chi subrouters:
 //   - root: fully anonymous (openapi.yaml, docs);
@@ -47,9 +63,35 @@ func NewServer(app *application.App, auth *Authenticator, corsOrigins []string) 
 // The CORS middleware, when enabled, sits outermost, ahead of all auth:
 // preflight OPTIONS carries no credentials and must not be blocked by auth.
 func (s *Server) Register(r chi.Router) {
+	// The auth middleware rejects before any handler runs and has no Server at
+	// hand; hand it the shared error mapping so there is exactly one. A zero
+	// Server (contract_test enumerates routes on one) has no authenticator and
+	// only registers the route tree.
+	if s.auth != nil {
+		s.auth.writeError = s.writeError
+	}
+
 	if s.cors.enabled() {
 		r.Use(s.cors.handle)
 	}
+
+	// Inside CORS so the panic answer still carries the CORS headers a browser
+	// needs to read it, and outside auth so a panic in the middleware itself is
+	// covered too.
+	r.Use(s.recoverPanics)
+
+	// Route-level failures answer in the contract's Error shape too: chi's defaults
+	// are plain-text "404 page not found" / "405 method not allowed", which the
+	// web client cannot parse (client.ts falls back to http_<status>). Both handlers
+	// still run inside the middleware chain, so CORS headers survive on them.
+	// They write the body directly instead of returning the error to wrap: the
+	// message is fixed here ("route not found"), not the domain sentinel's text.
+	r.NotFound(s.wrap(func(w http.ResponseWriter, _ *http.Request) error {
+		return writeJSON(w, http.StatusNotFound, ErrorBody{Code: "not_found", Message: "route not found"})
+	}))
+	r.MethodNotAllowed(s.wrap(func(w http.ResponseWriter, _ *http.Request) error {
+		return writeJSON(w, http.StatusMethodNotAllowed, ErrorBody{Code: "method_not_allowed", Message: "method not allowed"})
+	}))
 
 	r.Group(func(root chi.Router) {
 		root.Get("/api/v1/openapi.yaml", s.handleOpenAPI)
@@ -58,7 +100,7 @@ func (s *Server) Register(r chi.Router) {
 
 	r.Group(func(pub chi.Router) {
 		pub.Use(s.auth.Public())
-		pub.Get("/api/v1/system-info", s.handleSystemInfo)
+		pub.Get("/api/v1/system-info", s.wrap(s.handleSystemInfo))
 	})
 
 	r.Route("/api/v1", func(api chi.Router) {
