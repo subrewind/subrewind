@@ -25,6 +25,12 @@ type ErrorBody struct {
 	Message string `json:"message"`
 }
 
+// errPayloadTooLarge reports a request body over the interface layer's own
+// limit (8 MB for a capture). It is an interface-layer fact, not a domain
+// error: the limit exists to protect the server and no use case ever sees an
+// oversized body, so the sentinel lives here and not in domain / application.
+var errPayloadTooLarge = errors.New("payload too large")
+
 // writeError maps a domain / use case error to a status code and error body.
 //
 // Specific errors are matched first (they all specialize the generic domain
@@ -38,6 +44,11 @@ type ErrorBody struct {
 //	tts.ErrNotConfigured          → 422 tts_not_configured
 //	*tts.UpstreamError            → 502 tts_upstream_error
 //	TTS upstream timeout          → 504 tts_upstream_timeout
+//	ErrOnlineSubtitleExists       → 409 online_subtitle_exists
+//	ErrUnsupportedPageURL         → 422 unsupported_page_url
+//	ErrUnsupportedSubtitleFormat  → 422 unsupported_subtitle_format
+//	ErrSubtitleParseFailed        → 422 subtitle_parse_failed
+//	errPayloadTooLarge            → 413 payload_too_large
 //	domain.ErrNotFound            → 404 not_found
 //	domain.ErrConflict            → 409 conflict
 //	domain.ErrInvalid             → 422 validation_failed
@@ -68,6 +79,22 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		code, status = "tts_upstream_timeout", http.StatusGatewayTimeout
 	case isTTSUpstreamError(err):
 		code, status = "tts_upstream_error", http.StatusBadGateway
+	// The capture-specific sentinels carry their own codes (the extension
+	// tells "already captured, ask the user whether to overwrite" and
+	// "unrecognised page, this is not a video page" apart by them), so they
+	// must be matched before the generic branches below. They are not
+	// aliases of the generic domain errors, so the order is what keeps the
+	// specific code from being swallowed by a generic one.
+	case errors.Is(err, application.ErrOnlineSubtitleExists):
+		code, status = "online_subtitle_exists", http.StatusConflict
+	case errors.Is(err, application.ErrUnsupportedPageURL):
+		code, status = "unsupported_page_url", http.StatusUnprocessableEntity
+	case errors.Is(err, application.ErrUnsupportedSubtitleFormat):
+		code, status = "unsupported_subtitle_format", http.StatusUnprocessableEntity
+	case errors.Is(err, application.ErrSubtitleParseFailed):
+		code, status = "subtitle_parse_failed", http.StatusUnprocessableEntity
+	case errors.Is(err, errPayloadTooLarge):
+		code, status = "payload_too_large", http.StatusRequestEntityTooLarge
 	case errors.Is(err, domain.ErrNotFound):
 		code, status = "not_found", http.StatusNotFound
 	case errors.Is(err, domain.ErrConflict):

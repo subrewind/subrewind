@@ -182,20 +182,25 @@ func ftsMatches(t *testing.T, db *sql.DB, table, column string, rowid int64, ter
 	return n
 }
 
-func TestMigrateV2CreatesMediaSchema(t *testing.T) {
+// TestMigrateCreatesMediaSchema checks the shape of a fresh database after
+// every migration (currently v3): the tables, the FTS5 external-content
+// indexes, the triggers and the indexes the repositories rely on. The
+// version-specific additions of v3 (online_videos, the three subtitle_sets
+// columns, the videos CHECK) are covered by TestMigrateV3.
+func TestMigrateCreatesMediaSchema(t *testing.T) {
 	db := mediaFixture(t)
 
 	var version int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Errorf("user_version = %d, want 2", version)
+	if version != len(migrations) {
+		t.Errorf("user_version = %d, want %d", version, len(migrations))
 	}
 
 	tables := schemaObjects(t, db, "table")
 	wantTables := []string{
-		"cue_fts", "cue_lemma_fts", "cues", "jobs", "media_directories",
+		"cue_fts", "cue_lemma_fts", "cues", "jobs", "media_directories", "online_videos",
 		"schema_migrations", "subtitle_candidates", "subtitle_sets", "themes",
 		"user_settings", "users", "videos",
 	}
@@ -245,6 +250,7 @@ func TestMigrateV2CreatesMediaSchema(t *testing.T) {
 	for _, name := range []string{
 		"media_directories_owner_path",
 		"videos_owner_directory", "videos_owner_path", "videos_owner_fingerprint",
+		"online_videos_identity",
 		"subtitle_candidates_video",
 		"subtitle_sets_video_lang", "subtitle_sets_default",
 		"cues_set_start",
@@ -265,7 +271,7 @@ func TestMigrateV2CreatesMediaSchema(t *testing.T) {
 
 // The CHECK constraints are part of the contract: the media repositories rely
 // on the database rejecting out-of-whitelist values.
-func TestMigrateV2CheckConstraints(t *testing.T) {
+func TestMigrateCheckConstraints(t *testing.T) {
 	db := mediaFixture(t)
 	mediaSeed(t, db)
 
@@ -277,13 +283,18 @@ func TestMigrateV2CheckConstraints(t *testing.T) {
 	if err := insertVideo("local", "unchanged"); err != nil {
 		t.Errorf("source=local state=unchanged rejected: %v", err)
 	}
+	// 'online' is the source of an extension-captured video (schema v3); it
+	// has no directory, but the CHECK only guards the value.
+	if err := insertVideo("online", "added"); err != nil {
+		t.Errorf("source=online state=added rejected: %v", err)
+	}
 	for _, state := range []string{"added", "changed", "moved", "removed", "unsupported"} {
 		if err := insertVideo("local", state); err != nil {
 			t.Errorf("state=%s rejected: %v", state, err)
 		}
 	}
-	if err := insertVideo("online", "added"); err == nil {
-		t.Error("source='online' must violate the CHECK constraint")
+	if err := insertVideo("remote", "added"); err == nil {
+		t.Error("source='remote' must violate the CHECK constraint")
 	}
 	if err := insertVideo("local", "done"); err == nil {
 		t.Error("state='done' must violate the CHECK constraint")
@@ -446,13 +457,13 @@ func TestMigrateIsRepeatable(t *testing.T) {
 	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 2 {
-		t.Errorf("schema_migrations has %d rows, want 2", rows)
+	if rows != len(migrations) {
+		t.Errorf("schema_migrations has %d rows, want %d", rows, len(migrations))
 	}
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Errorf("user_version = %d, want 2", version)
+	if version != len(migrations) {
+		t.Errorf("user_version = %d, want %d", version, len(migrations))
 	}
 }

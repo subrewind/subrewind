@@ -99,7 +99,7 @@ func TestRebuildLemmaUnderMissingLemmatizeIsHonestNotSilent(t *testing.T) {
 	}
 	// And search over that index is honest too: the stored identity equals the
 	// live one, so it is a fallback index queried as a fallback index.
-	svc := NewSearchService(&fakeSearcher{}, settings)
+	svc := NewSearchService(&fakeSearcher{}, settings, nil)
 	out, err := svc.Search(context.Background(), 1, SearchInput{Query: "looking", Mode: "lemma"})
 	if err != nil {
 		t.Fatal(err)

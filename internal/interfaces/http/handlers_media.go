@@ -420,6 +420,22 @@ type searchHitDTO struct {
 	EndMs          int            `json:"endMs"`
 	Text           string         `json:"text"`
 	Highlights     []highlightDTO `json:"highlights"`
+	// Source / Platform / Links are the contract's online-video additions
+	// (1.2.0): source decides which playback URL the client uses, platform is
+	// the online video's platform for display (null for a local video), links
+	// carries the URLs the client may open.
+	Source   string   `json:"source"`
+	Platform *string  `json:"platform"`
+	Links    linksDTO `json:"links"`
+}
+
+// linksDTO holds the playback links of a hit. External is the playback page
+// URL of an online video (built by the use case from the platform identity,
+// time position included); null for a local video or when no platform adapter
+// could build it — the client then takes its "no link" branch. A partial
+// address is never filled in.
+type linksDTO struct {
+	External *string `json:"external"`
 }
 
 type highlightDTO struct {
@@ -434,13 +450,18 @@ type searchRespDTO struct {
 	LemmaDegraded bool           `json:"lemmaDegraded"`
 }
 
-// handleSearch runs a search. The two "absent" shapes of the scope parameter
-// mean different things and must not be merged: directoryIds absent =
-// unrestricted (nil); explicitly empty = restricted to the empty set (a
-// non-nil empty slice). Query().Get returns "" for both, so Has decides.
+// handleSearch runs a search. The "absent" shapes of the two scope parameters
+// each mean something different and must not be merged:
+//   - directoryIds absent = unrestricted (nil); explicitly empty = restricted
+//     to the empty set (a non-nil empty slice). Query().Get returns "" for both,
+//     so Has decides.
+//   - includeOnline absent = online videos included (nil); present, it must be
+//     true / false — anything else is 422 and never silently treated as the
+//     default.
 //
-// An empty scope is rejected by the use case with 422, not here: that is use
-// case semantics, not an interface-layer parsing detail.
+// An empty scope (empty directory set + includeOnline=false) is rejected by
+// the use case with 422, not here: that is use case semantics, not an
+// interface-layer parsing detail.
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) error {
 	params := r.URL.Query()
 	q := params.Get("q")
@@ -457,9 +478,17 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) error {
 		}
 		dirs = ids
 	}
+	var includeOnline *bool
+	if params.Has("includeOnline") {
+		v, ok := parseStrictBool(params.Get("includeOnline"))
+		if !ok {
+			return domain.ErrInvalid
+		}
+		includeOnline = &v
+	}
 
 	out, err := s.app.Search.Search(r.Context(), ownerOf(r), application.SearchInput{
-		Query: q, Mode: mode, DirectoryIDs: dirs,
+		Query: q, Mode: mode, DirectoryIDs: dirs, IncludeOnline: includeOnline,
 		Filename: filename, Limit: limit, Cursor: cursor,
 	})
 	if err != nil {
@@ -476,12 +505,24 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) error {
 			EndMs:         h.EndMs,
 			Text:          h.Text,
 			Highlights:    make([]highlightDTO, 0, len(h.Highlights)),
+			Source:        h.Source,
 		}
 		if h.DirectoryAlias != "" {
 			dto.DirectoryAlias = &h.DirectoryAlias
 		}
+		// The platform name is meaningful only on an online hit (the web client
+		// shows a badge / the platform name); a local hit keeps null, not "".
+		if h.Platform != "" {
+			dto.Platform = &h.Platform
+		}
 		for _, hl := range h.Highlights {
 			dto.Highlights = append(dto.Highlights, highlightDTO{Start: hl.Start, Length: hl.Length})
+		}
+		// When no URL can be built (no adapter and the like) the use case
+		// leaves it empty and this stays null: the web client takes its "no
+		// link" branch, and a half-built address is never sent.
+		if h.ExternalURL != "" {
+			dto.Links.External = &h.ExternalURL
 		}
 		items = append(items, dto)
 	}

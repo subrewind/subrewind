@@ -30,6 +30,13 @@ func NewSearcher(db *sql.DB) *Searcher { return &Searcher{db: db} }
 // capped by :coarse so a wildcard query's cross join stays bounded; CountCandidates
 // reproduces exactly that CTE to tell whether the cap was hit.
 //
+// The candidates CTE is the only place online_videos is joined: it supplies the
+// ingredients of a playback page URL (platform / platform_video_id / part) and
+// takes no part in the scope. online_videos.video_id is the primary key, so one
+// videos row pairs with at most one row and the LEFT JOIN changes neither the
+// candidate set's row count nor the pagination; CountCandidates therefore does
+// not need the join.
+//
 // De-duplication keeps one hit per (video_id, start_ms): several sets of the same
 // video may carry the same line (same sentence in two languages, or two tracks of
 // one language). The representative is chosen by target language first, then the
@@ -40,12 +47,14 @@ WITH candidates AS (
          v.id AS video_id, v.filename, v.source, v.directory_id,
          s.is_default, s.lang, s.offset_ms,
          d.alias AS dir_alias,
+         ov.platform, ov.platform_video_id, ov.part,
          CAST(ROUND(bm25(%s) * 1e6) AS INTEGER) AS rank_fixed
   FROM %s
   JOIN cues c              ON c.id = %s.rowid
   JOIN subtitle_sets s     ON s.id = c.set_id
   JOIN videos v            ON v.id = s.video_id
   LEFT JOIN media_directories d ON d.id = v.directory_id
+  LEFT JOIN online_videos ov ON ov.video_id = v.id
   WHERE ` + candidateScopeSQL + `
   ORDER BY rank_fixed ASC, c.id ASC
   LIMIT :coarse
@@ -58,7 +67,8 @@ deduped AS (
   FROM candidates
 )
 SELECT id, set_id, start_ms, end_ms, text, video_id, filename, source,
-       directory_id, is_default, lang, offset_ms, dir_alias, rank_fixed
+       directory_id, is_default, lang, offset_ms, dir_alias, rank_fixed,
+       platform, platform_video_id, part
 FROM deduped
 WHERE rn = 1
   AND (rank_fixed, id) > (:cursor_rank, :cursor_id)
@@ -75,27 +85,48 @@ LIMIT :limit
 // everything else is a named parameter so both callers pass sql.Named and never
 // positional values (dirs and filename each appear twice in the conditions).
 //
-// The two scope dimensions:
-//   - admission: a video must sit in a directory with enabled = 1 and
-//     index_scope = 1. Videos of disabled directories are excluded here,
-//     independently of any directory restriction.
-//   - directory restriction: :dirs is either SQL NULL (no restriction) or a real
-//     JSON array consumed by json_each. An explicit empty set is the array `[]`,
-//     which json_each expands to nothing, so every video is excluded — that is
-//     the "empty scope matches nothing" contract of search.ScopeEmpty.
+// The scope dimensions and how they divide the work:
+//   - admission: an online video is always searchable; a local video must sit in
+//     a directory with enabled = 1 and index_scope = 1. Videos of disabled
+//     directories are excluded here, independently of any directory restriction.
+//   - include_online = 0 additionally excludes online videos. It comes after
+//     the admission condition; the two are ANDed, which is what keeps them
+//     consistent.
+//   - directory restriction constrains local videos only. :dirs is either SQL
+//     NULL (no restriction) or a real JSON array consumed by json_each. An online
+//     video belongs to no directory (directory_id IS NULL); running it through
+//     the IN (...) would be false under every restriction — and the web client's
+//     "all selected" default sends every directory id together with
+//     includeOnline=true, so online videos would never show up. The condition is
+//     therefore "online OR unrestricted OR inside the set".
+//   - an explicit empty set (non-nil) is the array `[]`, which json_each expands
+//     to nothing: every local video is excluded, online videos stay (unless
+//     include_online = 0). That is the "empty scope matches nothing" contract
+//     of search.ScopeEmpty, completed by the include_online condition.
 const candidateScopeSQL = `%s MATCH :match
     AND s.owner_id = :owner
     AND s.excluded = 0
     AND s.import_state = 'imported'
-    AND (d.enabled = 1 AND d.index_scope = 1)
-    AND (:dirs IS NULL OR v.directory_id IN (SELECT value FROM json_each(:dirs)))
+    AND (v.source = 'online' OR (d.enabled = 1 AND d.index_scope = 1))
+    AND (:include_online = 1 OR v.source <> 'online')
+    AND (v.source = 'online' OR :dirs IS NULL OR v.directory_id IN (SELECT value FROM json_each(:dirs)))
     AND (:filename IS NULL OR instr(lower(v.filename), lower(:filename)) > 0)`
+
+// includeOnlineArg turns "online videos included?" into the 0/1 the SQL needs;
+// unspecified means included.
+func includeOnlineArg(f search.Filter) int {
+	if search.OnlineIncluded(f) {
+		return 1
+	}
+	return 0
+}
 
 // scopeNamedArgs are the named parameters of candidateScopeSQL other than MATCH;
 // Search and CountCandidates share them.
 func scopeNamedArgs(f search.Filter, dirs, filename any) []any {
 	return []any{
 		sql.Named("owner", int64(f.Owner)),
+		sql.Named("include_online", includeOnlineArg(f)),
 		sql.Named("dirs", dirs),
 		sql.Named("filename", filename),
 	}
@@ -181,19 +212,28 @@ func (s *Searcher) Search(ctx domain.Context, q *search.Query, f search.Filter) 
 		var dirID sql.NullInt64
 		var dirAlias sql.NullString
 		var lang sql.NullString
+		// The online identity columns come from the LEFT JOIN and are NULL for
+		// every local video; a NULL part falls back to 0, which is what tells
+		// "no part" apart from part 1.
+		var ovPlatform, ovVideoID sql.NullString
+		var ovPart sql.NullInt64
 		if err := rows.Scan(&h.CueID, &h.SetID, &h.StartMs, &h.EndMs, &h.Text,
 			&h.VideoID, &h.VideoFilename, &h.Source, &dirID, &h.IsDefault, &lang, &h.OffsetMs,
-			&dirAlias, &h.RankFixed); err != nil {
+			&dirAlias, &h.RankFixed, &ovPlatform, &ovVideoID, &ovPart); err != nil {
 			return search.Result{}, err
 		}
-		// directory_id is NULL only for a video outside any directory; such
-		// videos fail the admission condition, but the column is still nullable.
+		// directory_id is NULL only for a video outside any directory (online
+		// videos, and local videos of a directory that no longer exists); the
+		// column is nullable.
 		if dirID.Valid {
 			d := dirID.Int64
 			h.DirectoryID = &d
 		}
 		h.DirectoryAlias = dirAlias.String
 		h.Lang = lang.String
+		h.Platform = ovPlatform.String
+		h.PlatformVideoID = ovVideoID.String
+		h.Part = int(ovPart.Int64)
 		res.Items = append(res.Items, h)
 	}
 	if err := rows.Err(); err != nil {
@@ -218,7 +258,10 @@ func lastCueIDOfPage(res search.Result) int64 { return res.Items[len(res.Items)-
 // LIMIT :coarse — otherwise the count describes a different set than Search
 // pages through. The media_directories join stays: the scope conditions reference
 // d.enabled / d.index_scope, so dropping it would count a different set. bm25 is
-// not computed here — only membership in the set matters, not its order.
+// not computed here — only membership in the set matters, not its order. The
+// online_videos join is left out on purpose: the scope never references it and
+// the join in searchSQL does not change the row count (primary key, one to one),
+// so both queries still count the same set.
 func (s *Searcher) CountCandidates(ctx domain.Context, q *search.Query, f search.Filter) (int64, error) {
 	table, match := matchExprOf(q)
 	dirs, filename, err := filterArgs(f)

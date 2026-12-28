@@ -46,6 +46,7 @@ npm run dev
 |---|---|---|
 | `SUBREWIND_ADDR` | `127.0.0.1:28744` | HTTP 监听地址 |
 | `SUBREWIND_DATA_DIR` | `./data` | 数据目录（db / secrets / tts-cache / streams / logs） |
+| `SUBREWIND_EXTENSION_PATH` | `<数据目录>/extension/subrewind-extension.zip` | 浏览器扩展包（zip）路径，供 `GET /api/v1/extension/download` 下载（免鉴权）；文件缺失不算启动错误，端点回 404。换包后 ETag 按内容重算，无需重启 |
 | `SUBREWIND_LOG_LEVEL` | `info` | debug / info / warn / error。`info` 下记录 4xx 访问日志、5xx 与 panic 的错误日志（含原因）；2xx / 3xx 访问日志只在 `debug` 下记录 |
 | `SUBREWIND_LOG_FILE` | 未设 | 未设写 stdout（文本）；设了追加写该文件（JSON） |
 | `SUBREWIND_COOKIE_SECURE` | `auto` | Cookie Secure 位；auto 按请求是否 TLS 判定，也可 true / false |

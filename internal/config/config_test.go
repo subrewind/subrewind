@@ -3,6 +3,7 @@
 package config
 
 import (
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -15,6 +16,7 @@ var configEnvNames = []string{
 	"SUBREWIND_COOKIE_SECURE",
 	"SUBREWIND_CORS_ORIGINS",
 	"SUBREWIND_DATA_DIR",
+	"SUBREWIND_EXTENSION_PATH",
 	"SUBREWIND_FFMPEG",
 	"SUBREWIND_FFPROBE",
 	"SUBREWIND_HWACCEL",
@@ -61,14 +63,50 @@ func TestAddrAndDataDirDefaults(t *testing.T) {
 	}
 }
 
-// The plugin download variable stays out of scope: the browser extension is not
-// part of this workspace, so setting it must have no effect — otherwise a
-// corresponding field still lingers in Config.
-func TestRemovedVariablesAreIgnored(t *testing.T) {
+// The extension package path. It used to be a "removed variable" (the browser
+// extension was not part of this workspace); since contract 1.2.0 the server
+// serves the package at GET /extension/download, so the variable is a real
+// setting: an override is taken verbatim (the file is not checked at startup —
+// the download is optional), and the default lives under the data directory and
+// therefore follows SUBREWIND_DATA_DIR. Like every other variable, an empty
+// value counts as unset and takes the default.
+func TestExtensionPath(t *testing.T) {
+	// Default: <DataDir>/extension/subrewind-extension.zip, with the dev data
+	// dir (./data; filepath.Join drops the "./").
 	cleanConfigEnv(t)
-	t.Setenv("SUBREWIND_EXTENSION_PATH", "garbage")
-	if _, err := Load(); err != nil {
-		t.Fatalf("removed variables must not affect Load: %v", err)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join("data", "extension", "subrewind-extension.zip"); c.ExtensionPath != want {
+		t.Errorf("ExtensionPath default = %q, want %q", c.ExtensionPath, want)
+	}
+	// The default follows a relocated data dir.
+	t.Setenv("SUBREWIND_DATA_DIR", "/srv/subrewind")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join("/srv/subrewind", "extension", "subrewind-extension.zip"); c.ExtensionPath != want {
+		t.Errorf("ExtensionPath with relocated DataDir = %q, want %q", c.ExtensionPath, want)
+	}
+	// An override is taken verbatim; a file that does not exist is not an error.
+	t.Setenv("SUBREWIND_EXTENSION_PATH", "/opt/packages/my-extension.zip")
+	c, err = Load()
+	if err != nil {
+		t.Fatalf("EXTENSION_PATH override must not fail Load: %v", err)
+	}
+	if c.ExtensionPath != "/opt/packages/my-extension.zip" {
+		t.Errorf("ExtensionPath override = %q", c.ExtensionPath)
+	}
+	// An empty value counts as unset: back to the default under the data dir.
+	t.Setenv("SUBREWIND_EXTENSION_PATH", "")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join("/srv/subrewind", "extension", "subrewind-extension.zip"); c.ExtensionPath != want {
+		t.Errorf("EXTENSION_PATH=\"\" → %q, want the default %q", c.ExtensionPath, want)
 	}
 }
 

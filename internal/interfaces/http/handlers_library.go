@@ -318,3 +318,18 @@ func parseDirectoryIDs(v string) ([]int64, bool) {
 	}
 	return out, true
 }
+
+// parseStrictBool accepts only the true / false spellings the contract
+// documents (case-insensitive). strconv.ParseBool is deliberately not used: it
+// also takes 1 / 0 / t / f and friends, and the contract says only true /
+// false, so the implementation must not be wider than the contract. The second
+// result reports whether v was a recognised spelling.
+func parseStrictBool(v string) (bool, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "true":
+		return true, true
+	case "false":
+		return false, true
+	}
+	return false, false
+}

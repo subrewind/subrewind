@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/subrewind/subrewind/internal/domain"
@@ -273,22 +274,49 @@ func (r *CueRepository) DeleteBySet(ctx domain.Context, setID int64) error {
 	return err
 }
 
+// cueInsertChunk is the most cues one INSERT statement carries. Each cue binds
+// 8 parameters and SQLite caps a statement at 32766 of them (SQLITE_MAX_VARIABLE_NUMBER
+// of the bundled build; above that the statement fails with "too many SQL
+// variables"), so the ceiling is 4095 cues. 4000 keeps a margin below it. A two-hour
+// lecture or a sentence-wise AI transcript easily exceeds the ceiling, hence the
+// chunking: callers hand in the whole batch and never see the limit.
+const cueInsertChunk = 4000
+
 // InsertBatch inserts cues in bulk (importer; the trigger maintains the FTS
 // index). Transaction-aware for the same reason as DeleteBySet. ID / CreatedAt /
 // UpdatedAt are filled by the repository; LemmaText / LemmaJSON are always
 // written as NULL — the importer only carries text, lemmas are the lemmatize
 // job's derivative.
+//
+// The batch is split into statements of at most cueInsertChunk cues (see there).
+// All chunks run on the executor the ctx carries: inside a transaction they are
+// one unit with it, outside they are separate autocommit statements — same as
+// the unsplit insert always was. The FTS triggers fire per row, so chunking
+// changes nothing for them.
+//
+// IDs come back through RETURNING: every row reports its own rowid, and the
+// backfill relies on no assumption about how SQLite allocates them. Deriving
+// first = LastInsertId - (n-1) would be wrong across chunks whenever the
+// allocation is not contiguous (another writer, or a concurrent delete of the
+// top rowid letting the next insert reuse it).
 func (r *CueRepository) InsertBatch(ctx domain.Context, setID int64, cues []indexing.Cue) error {
 	if len(cues) == 0 {
 		return nil
 	}
 	now := isoNowT()
-	// With a multi-row VALUES insert, LastInsertId returns the rowid of the
-	// **last** row. This statement never passes an explicit id, and SQLite gives
-	// each row the previous rowid + 1 (no AUTOINCREMENT, which would break this:
-	// it tracks the high-water mark in sqlite_sequence instead), so first = last -
-	// (n-1) and the ids are backfilled in order. TestCueInsertBatchFillsIDs pins
-	// this assumption.
+	for start := 0; start < len(cues); start += cueInsertChunk {
+		end := min(start+cueInsertChunk, len(cues))
+		if err := r.insertChunk(ctx, setID, cues[start:end], now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// insertChunk inserts one statement's worth of cues and fills their ID / SetID /
+// CreatedAt / UpdatedAt. The ids are read in row order: SQLite returns the
+// RETURNING rows in the order the VALUES list produced them.
+func (r *CueRepository) insertChunk(ctx domain.Context, setID int64, cues []indexing.Cue, now string) error {
 	var sb strings.Builder
 	sb.WriteString(`INSERT INTO cues(set_id, start_ms, end_ms, text, lemma_text, lemma_json, created_at, updated_at) VALUES `)
 	args := make([]any, 0, len(cues)*8)
@@ -299,17 +327,31 @@ func (r *CueRepository) InsertBatch(ctx domain.Context, setID int64, cues []inde
 		sb.WriteString("(?,?,?,?,?,?,?,?)")
 		args = append(args, setID, c.StartMs, c.EndMs, c.Text, nil, nil, now, now)
 	}
-	res, err := conn(ctx, r.db).ExecContext(ctx, sb.String(), args...)
+	sb.WriteString(` RETURNING id`)
+	// QueryContext, not ExecContext: the result of Exec has no way to read the
+	// returned rows.
+	rows, err := conn(ctx, r.db).QueryContext(ctx, sb.String(), args...)
 	if err != nil {
 		return err
 	}
-	last, err := res.LastInsertId()
-	if err != nil {
+	defer func() { _ = rows.Close() }()
+	i := 0
+	for rows.Next() {
+		if i >= len(cues) {
+			break
+		}
+		if err := rows.Scan(&cues[i].ID); err != nil {
+			return err
+		}
+		i++
+	}
+	if err := rows.Err(); err != nil {
 		return err
 	}
-	first := last - int64(len(cues)) + 1
+	if i != len(cues) {
+		return fmt.Errorf("insert cues for set %d: %d of %d rows returned an id", setID, i, len(cues))
+	}
 	for i := range cues {
-		cues[i].ID = first + int64(i)
 		cues[i].SetID = setID
 		cues[i].CreatedAt = now
 		cues[i].UpdatedAt = now

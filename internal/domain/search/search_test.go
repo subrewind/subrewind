@@ -106,6 +106,11 @@ func TestCursorPack(t *testing.T) {
 // "unrestricted", empty is "nothing". A len()==0 implementation of ScopeEmpty
 // would flag every unrestricted search as invalid; a nil-only check would let
 // the empty set through and search everything. Both regressions are pinned.
+//
+// Since online videos joined the scope, an empty directory set alone is no
+// longer an empty scope: online videos belong to no directory and are still
+// admitted unless IncludeOnline says otherwise. The scope is empty only when
+// the directory set is the empty set AND online videos are excluded.
 func TestScopeEmptyNilVsEmptySlice(t *testing.T) {
 	if ScopeEmpty(Filter{}) {
 		t.Error("nil DirectoryIDs means unrestricted and must not be an empty scope")
@@ -113,7 +118,35 @@ func TestScopeEmptyNilVsEmptySlice(t *testing.T) {
 	if ScopeEmpty(Filter{DirectoryIDs: []int64{3}}) {
 		t.Error("a non-empty directory set must not be an empty scope")
 	}
-	if !ScopeEmpty(Filter{DirectoryIDs: []int64{}}) {
-		t.Error("an explicitly empty directory set is an empty scope")
+	if ScopeEmpty(Filter{DirectoryIDs: []int64{}}) {
+		t.Error("an empty directory set with online videos included is not an empty scope")
+	}
+	no := false
+	if !ScopeEmpty(Filter{DirectoryIDs: []int64{}, IncludeOnline: &no}) {
+		t.Error("an empty directory set with online videos excluded is an empty scope")
+	}
+	yes := true
+	if ScopeEmpty(Filter{DirectoryIDs: []int64{}, IncludeOnline: &yes}) {
+		t.Error("an explicitly included online scope must not be empty")
+	}
+}
+
+// OnlineIncluded defaults to included: a zero-value Filter (the common shape
+// all over the package) must admit online videos. A bool field would have made
+// "omitted" mean "excluded" — the exact regression this guards.
+func TestOnlineIncludedDefaultsToTrue(t *testing.T) {
+	if !OnlineIncluded(Filter{}) {
+		t.Error("an unspecified IncludeOnline must include online videos")
+	}
+	no := false
+	if OnlineIncluded(Filter{IncludeOnline: &no}) {
+		t.Error("IncludeOnline=false must exclude online videos")
+	}
+	yes := true
+	if !OnlineIncluded(Filter{IncludeOnline: &yes}) {
+		t.Error("IncludeOnline=true must include online videos")
+	}
+	if ScopeEmpty(Filter{IncludeOnline: &no}) {
+		t.Error("no directory restriction with online excluded still searches local videos: not an empty scope")
 	}
 }

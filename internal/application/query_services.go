@@ -11,6 +11,7 @@ import (
 	"github.com/subrewind/subrewind/internal/domain/indexing"
 	"github.com/subrewind/subrewind/internal/domain/language"
 	"github.com/subrewind/subrewind/internal/domain/library"
+	"github.com/subrewind/subrewind/internal/domain/online"
 	"github.com/subrewind/subrewind/internal/domain/search"
 	"github.com/subrewind/subrewind/internal/domain/settings"
 )
@@ -151,7 +152,7 @@ const ServerVersion = "0.1.0"
 
 // ContractVersion is the API contract version: a hardcoded package constant,
 // matching api/openapi.yaml's info.version.
-const ContractVersion = "1.1.0"
+const ContractVersion = "1.2.0"
 
 // Info assembles the owner-independent handshake info. Languages lists every
 // registered language processor (the registry decides, not a hardcoded list).
@@ -255,16 +256,21 @@ func (s *CueService) ListBySet(ctx domain.Context, owner domain.OwnerID, setID i
 
 // SearchService runs a search: it decides whether lemma matching has to degrade
 // to exact, normalizes the query, runs the engine, then does the wildcard
-// filtering and the highlighting on the hits.
+// filtering and the highlighting on the hits, and builds the playback page URL
+// of online hits.
 type SearchService struct {
 	searcher search.Searcher
 	settings settingsRepo
+	// adapters may be nil: no online hit then gets a URL (ExternalURL stays
+	// empty). Production wiring must supply it.
+	adapters PlatformRegistry
 }
 
 // NewSearchService builds the search use case; settings supplies targetLanguage
-// and lemmaProcessor for the degradation decision.
-func NewSearchService(searcher search.Searcher, settings settingsRepo) *SearchService {
-	return &SearchService{searcher: searcher, settings: settings}
+// and lemmaProcessor for the degradation decision. adapters builds the playback
+// page URL of online hits and may be nil.
+func NewSearchService(searcher search.Searcher, settings settingsRepo, adapters PlatformRegistry) *SearchService {
+	return &SearchService{searcher: searcher, settings: settings, adapters: adapters}
 }
 
 // SearchInput is one search request. An empty Mode means lemma; when the live
@@ -272,16 +278,18 @@ func NewSearchService(searcher search.Searcher, settings settingsRepo) *SearchSe
 // to exact and says so via LemmaDegraded.
 //
 // Scope follows search.Filter's convention: DirectoryIDs nil = no directory
-// restriction, a non-nil empty slice = restricted to the empty set. The
-// interface layer translates "parameter absent / explicitly empty" into these
-// two shapes; the use case only knows the shapes, not URL parameters.
+// restriction, a non-nil empty slice = restricted to the empty set;
+// IncludeOnline nil = default (online videos included). The interface layer
+// translates "parameter absent / explicitly empty" into these shapes; the use
+// case only knows the shapes, not URL parameters.
 type SearchInput struct {
-	Query        string
-	Mode         string
-	DirectoryIDs []int64
-	Filename     string
-	Limit        int
-	Cursor       string
+	Query         string
+	Mode          string
+	DirectoryIDs  []int64
+	IncludeOnline *bool
+	Filename      string
+	Limit         int
+	Cursor        string
 }
 
 // SearchOutput is one page of search results (DTO shape).
@@ -369,14 +377,15 @@ func (s *SearchService) Search(ctx domain.Context, owner domain.OwnerID, in Sear
 	}
 
 	f := search.Filter{
-		Owner:        owner,
-		Mode:         mode,
-		DirectoryIDs: in.DirectoryIDs,
-		Filename:     in.Filename,
-		Limit:        in.Limit,
-		CursorRank:   cursorRank,
-		CursorID:     cursorID,
-		TargetLang:   targetLang,
+		Owner:         owner,
+		Mode:          mode,
+		DirectoryIDs:  in.DirectoryIDs,
+		IncludeOnline: in.IncludeOnline,
+		Filename:      in.Filename,
+		Limit:         in.Limit,
+		CursorRank:    cursorRank,
+		CursorID:      cursorID,
+		TargetLang:    targetLang,
 	}
 	// An empty scope is an invalid request, not "search everything": the scope
 	// is the user's explicit selection (requirement §5.5), and treating it as
@@ -401,6 +410,8 @@ func (s *SearchService) Search(ctx domain.Context, owner domain.OwnerID, in Sear
 	// segment); every query gets its highlights.
 	highlightAndFilter(q, &res, mode, targetLang)
 
+	fillExternalURLs(s.adapters, res.Items)
+
 	out := &SearchOutput{
 		Items:         res.Items,
 		Truncated:     truncated,
@@ -420,6 +431,34 @@ func (s *SearchService) Search(ctx domain.Context, owner domain.OwnerID, in Sear
 // "unify" them without re-indexing.
 func foldQuery(w string) string {
 	return strings.ToLower(w)
+}
+
+// fillExternalURLs builds the playback page URL (with start and end time) of
+// the online hits (requirement §5.6).
+//
+// Time basis: a cue's start/end are in the subtitle set's coordinates and only
+// become playback times after the set offset is added; the adapter receives
+// playback times and does not care about offsets. When no URL can be built (no
+// adapter registry, platform not registered, identity columns missing) the URL
+// is left empty — no error and no half-built address: the web client already
+// has a "no URL" branch, and the hit itself must still be returned. Local
+// videos are not touched.
+func fillExternalURLs(adapters PlatformRegistry, items []search.Hit) {
+	if adapters == nil {
+		return
+	}
+	for i := range items {
+		h := &items[i]
+		if h.Source != string(library.SourceOnline) || h.Platform == "" || h.PlatformVideoID == "" {
+			continue
+		}
+		adapter, ok := adapters.Get(h.Platform)
+		if !ok {
+			continue
+		}
+		h.ExternalURL = adapter.PlaybackURL(online.Ref{PlatformVideoID: h.PlatformVideoID, Part: h.Part},
+			h.StartMs+h.OffsetMs, h.EndMs+h.OffsetMs)
+	}
 }
 
 // decodeCursor / encodeCursor wrap the packed (rank, id) in base64. The cursor

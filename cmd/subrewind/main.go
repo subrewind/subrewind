@@ -26,6 +26,7 @@ import (
 	inflang "github.com/subrewind/subrewind/internal/infrastructure/language/en"
 	ls "github.com/subrewind/subrewind/internal/infrastructure/languageservice"
 	infmedia "github.com/subrewind/subrewind/internal/infrastructure/media"
+	"github.com/subrewind/subrewind/internal/infrastructure/platform"
 	infsq "github.com/subrewind/subrewind/internal/infrastructure/sqlite"
 	infsub "github.com/subrewind/subrewind/internal/infrastructure/subtitle"
 	inftts "github.com/subrewind/subrewind/internal/infrastructure/tts"
@@ -141,7 +142,12 @@ func runServe() error {
 		Settings:   infsq.NewSettingsRepository(db),
 		Searcher:   infsq.NewSearcher(db),
 		Themes:     infsq.NewThemeRepository(db),
-		Tx:         infsq.NewTxManager(db),
+		// Online videos: without these two NewApp leaves App.Capture /
+		// App.Online nil and every online endpoint answers 500. Adapters is
+		// also what lets search build the external link of an online hit.
+		Online:   infsq.NewOnlineRepository(db),
+		Adapters: platform.Adapters,
+		Tx:       infsq.NewTxManager(db),
 	}
 	app := application.NewApp(
 		repos,
@@ -191,6 +197,9 @@ func runServe() error {
 	authn := httpx.NewAuthenticator(app, cfg.CookieSecure, cfg.TrustedProxies)
 	server := httpx.NewServer(app, authn, cfg.CORSOrigins)
 	server.SetLogger(logger)
+	// The extension package is optional: a missing file only means
+	// GET /extension/download answers 404, never a startup failure.
+	server.SetExtensionPath(cfg.ExtensionPath)
 
 	mux := chi.NewRouter()
 	server.Register(mux)

@@ -44,12 +44,12 @@ func scopeService(t *testing.T) (*SearchService, *recordingSearcher) {
 		t.Fatal(err)
 	}
 	rec := &recordingSearcher{}
-	return NewSearchService(rec, infsq.NewSettingsRepository(db)), rec
+	return NewSearchService(rec, infsq.NewSettingsRepository(db), nil), rec
 }
 
 // Input → Filter translation: DirectoryIDs is passed through verbatim — nil and
 // a non-nil empty slice must keep their distinct shapes; normalizing them would
-// lose the "empty set".
+// lose the "empty set". IncludeOnline is passed through as the same pointer.
 func TestSearchInputMapsToFilterScope(t *testing.T) {
 	svc, rec := scopeService(t)
 	cases := []struct {
@@ -57,6 +57,7 @@ func TestSearchInputMapsToFilterScope(t *testing.T) {
 		in   SearchInput
 	}{
 		{"nil directories", SearchInput{Query: "look", Mode: "exact"}},
+		{"empty directory set", SearchInput{Query: "look", Mode: "exact", DirectoryIDs: []int64{}}},
 		{"directory 1", SearchInput{Query: "look", Mode: "exact", DirectoryIDs: []int64{1}}},
 	}
 	for _, c := range cases {
@@ -71,30 +72,46 @@ func TestSearchInputMapsToFilterScope(t *testing.T) {
 		if (got == nil) != (want == nil) || len(got) != len(want) {
 			t.Errorf("%s: Filter.DirectoryIDs = %#v, want %#v (nil-ness must survive)", c.name, got, want)
 		}
-		if rec.last.TargetLang != "en" {
-			t.Errorf("%s: Filter.TargetLang = %q, want the targetLanguage default en", c.name, rec.last.TargetLang)
+		if rec.last.IncludeOnline != nil {
+			t.Errorf("%s: unset IncludeOnline must reach the Filter as nil (default), got %v", c.name, *rec.last.IncludeOnline)
+		}
+	}
+
+	no, yes := false, true
+	for _, c := range []struct {
+		name string
+		flag *bool
+	}{{"false", &no}, {"true", &yes}} {
+		if _, err := svc.Search(context.Background(), 1, SearchInput{Query: "look", Mode: "exact", IncludeOnline: c.flag}); err != nil {
+			t.Fatalf("includeOnline=%s: %v", c.name, err)
+		}
+		if rec.last.IncludeOnline == nil || *rec.last.IncludeOnline != *c.flag {
+			t.Errorf("includeOnline=%s must reach the Filter verbatim, got %v", c.name, rec.last.IncludeOnline)
 		}
 	}
 }
 
-// An empty scope (an explicit empty directory set) → ErrInvalid (422 at the
-// interface layer), and the searcher is never touched: it must not silently
-// degrade into "search everything".
+// An empty scope (explicit empty directory set + online videos excluded) →
+// ErrInvalid (422 at the interface layer), and the searcher is never touched:
+// it must not silently degrade into "search everything".
 func TestSearchRejectsEmptyScope(t *testing.T) {
 	svc, rec := scopeService(t)
-	_, err := svc.Search(context.Background(), 1, SearchInput{Query: "look", Mode: "exact", DirectoryIDs: []int64{}})
+	no := false
+	_, err := svc.Search(context.Background(), 1, SearchInput{Query: "look", Mode: "exact", DirectoryIDs: []int64{}, IncludeOnline: &no})
 	if !errors.Is(err, domain.ErrInvalid) {
 		t.Fatalf("empty scope must be ErrInvalid, got %v", err)
 	}
 	if rec.calls != 0 {
 		t.Fatalf("empty scope must be rejected before reaching the searcher, searcher was called %d times", rec.calls)
 	}
-	// Control: a non-empty directory set is legal and reaches the searcher.
-	if _, err := svc.Search(context.Background(), 1, SearchInput{Query: "look", Mode: "exact", DirectoryIDs: []int64{1, 2}}); err != nil {
-		t.Fatalf("a non-empty directory set must be accepted, got %v", err)
+	// Control: the same empty directory set with online videos included is
+	// legal, reaches the searcher normally, and the empty-set shape is kept.
+	yes := true
+	if _, err := svc.Search(context.Background(), 1, SearchInput{Query: "look", Mode: "exact", DirectoryIDs: []int64{}, IncludeOnline: &yes}); err != nil {
+		t.Fatalf("empty directory set with online included must be accepted, got %v", err)
 	}
-	if rec.calls == 0 || len(rec.last.DirectoryIDs) != 2 {
-		t.Fatalf("searcher must have been called with both directories, got calls=%d dirs=%#v", rec.calls, rec.last.DirectoryIDs)
+	if rec.calls == 0 || rec.last.DirectoryIDs == nil || len(rec.last.DirectoryIDs) != 0 {
+		t.Fatalf("searcher must have been called with the explicit empty set, got calls=%d dirs=%#v", rec.calls, rec.last.DirectoryIDs)
 	}
 }
 

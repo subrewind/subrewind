@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -72,6 +73,12 @@ type Config struct {
 	// matched exactly; no wildcards. Only needed when the web client is deployed
 	// separately from the server (different port or domain).
 	CORSOrigins []string
+	// ExtensionPath is the browser extension package (zip) served by
+	// GET /extension/download (SUBREWIND_EXTENSION_PATH; default
+	// <DataDir>/extension/subrewind-extension.zip, resolved after DataDir).
+	// The download is an optional capability: a missing file is not a startup
+	// error, the endpoint simply answers 404.
+	ExtensionPath string
 }
 
 // Load reads the configuration from the environment. A variable set to the
@@ -169,6 +176,11 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	c.CORSOrigins = origins
+	// The extension package default lives under the data directory, so it must
+	// be resolved after DataDir is final (hence here, not in the literal
+	// above). Like every other variable, an empty value counts as unset and
+	// takes the default.
+	c.ExtensionPath = getenv("SUBREWIND_EXTENSION_PATH", filepath.Join(c.DataDir, "extension", "subrewind-extension.zip"))
 	return c, nil
 }
 

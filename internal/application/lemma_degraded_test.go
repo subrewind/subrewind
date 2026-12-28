@@ -62,7 +62,7 @@ func degradeFixture(t *testing.T, storedProcessor, currentIdentity string) (*Sea
 	}
 	registerDegradeProcessor(t, &degradeProcessor{identity: currentIdentity})
 	searcher := &fakeSearcher{}
-	return NewSearchService(searcher, settings), NewSystemService(fakeUserCount{}, settings, nil), searcher
+	return NewSearchService(searcher, settings, nil), NewSystemService(fakeUserCount{}, settings, nil), searcher
 }
 
 // fakeSearcher satisfies search.Searcher and records the mode it was called

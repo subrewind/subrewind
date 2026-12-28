@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -367,6 +368,156 @@ func TestCueInsertBatchEmpty(t *testing.T) {
 	}
 	if n, _ := cueRepo.CountTotal(context.Background()); n != 0 {
 		t.Fatalf("empty batch must insert nothing, got %d", n)
+	}
+}
+
+// dbCueIDs reads (id, text) of a set's cues ordered by id, the ground truth the
+// backfilled IDs are checked against.
+func dbCueIDs(t *testing.T, db *sql.DB, setID int64) (ids []int64, texts []string) {
+	t.Helper()
+	rows, err := db.Query(`SELECT id, text FROM cues WHERE set_id=? ORDER BY id`, setID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var id int64
+		var text string
+		if err := rows.Scan(&id, &text); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+		texts = append(texts, text)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return ids, texts
+}
+
+// One InsertBatch above the SQLite variable limit (8 parameters per cue, so a
+// single-statement insert fails from 4096 cues on with "too many SQL
+// variables"). Every cue must land, each backfilled ID must be that cue's real
+// rowid (text round-trips through Get), and the FTS trigger must have indexed
+// the tail of the batch as well as the head — the chunks past the first are
+// exactly what a naive split would drop.
+func TestCueInsertBatchExceedsVariableLimit(t *testing.T) {
+	_, cueRepo, db := searchFixture(t)
+	ctx := context.Background()
+	seedSet(t, db, cueRepo, 1, "en", nil, 0)
+	// 3 full chunks plus a remainder, so the last chunk is partial too.
+	const n = 2*cueInsertChunk + 37
+	cues := make([]indexing.Cue, n)
+	for i := range cues {
+		cues[i] = indexing.Cue{StartMs: i * 10, EndMs: i*10 + 5, Text: fmt.Sprintf("line %d", i)}
+	}
+	if err := cueRepo.InsertBatch(ctx, 1, cues); err != nil {
+		t.Fatalf("InsertBatch of %d cues: %v", n, err)
+	}
+	ids, texts := dbCueIDs(t, db, 1)
+	if len(ids) != n {
+		t.Fatalf("rows = %d, want %d", len(ids), n)
+	}
+	if len(setOfIDs(ids)) != n {
+		t.Fatalf("backfilled ids must be distinct, got %d unique of %d", len(setOfIDs(ids)), n)
+	}
+	for i, c := range cues {
+		if c.ID != ids[i] || c.Text != texts[i] {
+			t.Fatalf("cue %d: backfilled id %d / text %q, db row %d / %q", i, c.ID, c.Text, ids[i], texts[i])
+		}
+		if c.SetID != 1 || c.CreatedAt == "" || c.UpdatedAt == "" {
+			t.Fatalf("cue %d not stamped: %+v", i, c)
+		}
+	}
+	// The ids are real keys: reading the last cue by its backfilled id must
+	// return the last cue (a contiguous-ids shortcut would point elsewhere).
+	last := cues[n-1]
+	got, err := cueRepo.Get(ctx, last.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != last.Text {
+		t.Fatalf("Get(%d) = %q, want %q", last.ID, got.Text, last.Text)
+	}
+	// FTS: a word only the tail carries.
+	if ftsCount(t, db, "cue_fts", fmt.Sprintf("%d", n-1)) != 1 {
+		t.Fatalf("the cue past the variable limit must be in the text index, got %d hits", ftsCount(t, db, "cue_fts", fmt.Sprintf("%d", n-1)))
+	}
+	if cnt, err := cueRepo.CountBySet(ctx, 1); err != nil || cnt != n {
+		t.Fatalf("CountBySet = %d (%v), want %d", cnt, err, n)
+	}
+	assertIntegrity(t, db)
+}
+
+func setOfIDs(ids []int64) map[int64]struct{} {
+	m := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		m[id] = struct{}{}
+	}
+	return m
+}
+
+// The id backfill must survive a rowid allocation that is not what a
+// high-water-mark assumption predicts. Before the batch the top rowid is
+// deleted (no AUTOINCREMENT, so SQLite hands that rowid to the next insert)
+// and the batch spans two chunks. The rows still come out contiguous here —
+// one statement cannot interleave with itself — so this case does not
+// distinguish the chunked implementation from the old single statement; it
+// pins that the chunking never derives ids across chunk boundaries from
+// LastInsertId arithmetic, which would be wrong the moment another writer
+// (or a freed rowid) sits between two chunks.
+func TestCueInsertBatchIDsWithFreedTopRowid(t *testing.T) {
+	_, cueRepo, db := searchFixture(t)
+	ctx := context.Background()
+	seedSet(t, db, cueRepo, 1, "en", nil, 0)
+	// Two scratch rows under another set (video 2, dodging the (video, lang)
+	// unique index); the higher one is deleted so its rowid is freed.
+	addVideo(t, db, 2)
+	if _, err := db.Exec(`INSERT INTO subtitle_sets(id, owner_id, video_id, lang, created_at, updated_at)
+		VALUES(9, 1, 2, 'en', '2026', '2026')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cueRepo.InsertBatch(ctx, 9, []indexing.Cue{{StartMs: 0, EndMs: 1, Text: "scratch a"}, {StartMs: 2, EndMs: 3, Text: "scratch b"}}); err != nil {
+		t.Fatal(err)
+	}
+	var freed int64
+	if err := db.QueryRow(`SELECT id FROM cues WHERE text='scratch b'`).Scan(&freed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`DELETE FROM cues WHERE id=?`, freed); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = cueInsertChunk + 5
+	cues := make([]indexing.Cue, n)
+	for i := range cues {
+		cues[i] = indexing.Cue{StartMs: i * 10, EndMs: i*10 + 5, Text: fmt.Sprintf("line %d", i)}
+	}
+	if err := cueRepo.InsertBatch(ctx, 1, cues); err != nil {
+		t.Fatalf("InsertBatch: %v", err)
+	}
+	// Precondition: the first row really took the freed rowid, so the ids do
+	// not start at freed + 1 and the allocation is not what a high-water-mark
+	// assumption would predict.
+	if cues[0].ID != freed {
+		t.Fatalf("precondition: first cue should reuse the freed rowid %d, got %d", freed, cues[0].ID)
+	}
+	ids, texts := dbCueIDs(t, db, 1)
+	if len(ids) != n {
+		t.Fatalf("rows of set 1 = %d, want %d", len(ids), n)
+	}
+	for i, c := range cues {
+		if c.ID != ids[i] || c.Text != texts[i] {
+			t.Fatalf("cue %d: backfilled id %d, db row %d (%q)", i, c.ID, ids[i], texts[i])
+		}
+	}
+	// The chunk boundary specifically: the first row of the second chunk.
+	got, err := cueRepo.Get(ctx, cues[cueInsertChunk].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Text != cues[cueInsertChunk].Text {
+		t.Fatalf("Get(%d) = %q, want %q (chunk boundary id points at the wrong row)", cues[cueInsertChunk].ID, got.Text, cues[cueInsertChunk].Text)
 	}
 }
 

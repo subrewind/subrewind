@@ -150,9 +150,12 @@ type Highlight struct {
 	Length int `json:"length"`
 }
 
-// Filter narrows a search. Local videos only match when their directory is
-// enabled (the searcher's WHERE clause enforces that); DirectoryIDs further
-// restricts the directory set.
+// Filter narrows a search. The scope has two dimensions: DirectoryIDs limits
+// the local directory set, IncludeOnline decides whether online videos take
+// part. A local video must sit in an enabled directory (the searcher's WHERE
+// clause enforces that); an online video belongs to no directory, so the
+// directory restriction does not apply to it — whether it shows up is decided
+// by IncludeOnline alone.
 type Filter struct {
 	Owner domain.OwnerID
 	Mode  Mode
@@ -162,18 +165,30 @@ type Filter struct {
 	// len() == 0 check would silently turn the empty set into "unrestricted"
 	// and search everything. That mistake is exactly why ScopeEmpty exists.
 	DirectoryIDs []int64
-	Filename     string
-	Limit        int
-	CursorRank   int64
-	CursorID     int64
-	TargetLang   string
+	// IncludeOnline: nil means "default" (online videos included); a pointer to
+	// false means "local videos only". It is a pointer on purpose: the zero
+	// value of a bool is false, and the Filter literals all over the package
+	// omit most fields, so a plain bool would silently switch every one of
+	// them to "online excluded". Read it through OnlineIncluded, never
+	// dereference it directly.
+	IncludeOnline *bool
+	Filename      string
+	Limit         int
+	CursorRank    int64
+	CursorID      int64
+	TargetLang    string
 }
 
+// OnlineIncluded reports whether the filter admits online videos; unspecified
+// means included.
+func OnlineIncluded(f Filter) bool { return f.IncludeOnline == nil || *f.IncludeOnline }
+
 // ScopeEmpty reports whether the filter's scope can match nothing at all: the
-// directory restriction is the empty set. Callers must treat it as an invalid
-// request (requirement §5.5: an empty scope never silently searches everything).
+// directory restriction is the empty set and online videos are excluded.
+// Callers must treat it as an invalid request (requirement §5.5: an empty
+// scope never silently searches everything).
 func ScopeEmpty(f Filter) bool {
-	return f.DirectoryIDs != nil && len(f.DirectoryIDs) == 0
+	return f.DirectoryIDs != nil && len(f.DirectoryIDs) == 0 && !OnlineIncluded(f)
 }
 
 // Searcher is the retrieval engine port; the implementation lives in
@@ -212,6 +227,15 @@ type Hit struct {
 	OffsetMs       int
 	IsDefault      bool
 	Lang           string
+	// Platform / PlatformVideoID / Part are the online identity of the video
+	// (the ingredients of a playback page URL); all zero for a local video. The
+	// use case layer decides from them whether a URL can be built.
+	Platform        string
+	PlatformVideoID string
+	Part            int
+	// ExternalURL is the playback page URL with the hit's time position,
+	// filled by the use case layer; empty when none can be built.
+	ExternalURL string
 }
 
 // cursorSep separates rank and id inside the packed cursor.

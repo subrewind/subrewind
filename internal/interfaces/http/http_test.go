@@ -21,9 +21,17 @@ import (
 	"github.com/subrewind/subrewind/internal/domain/language"
 	infauth "github.com/subrewind/subrewind/internal/infrastructure/auth"
 	inflang "github.com/subrewind/subrewind/internal/infrastructure/language/en"
+	"github.com/subrewind/subrewind/internal/infrastructure/platform"
 	infsq "github.com/subrewind/subrewind/internal/infrastructure/sqlite"
 	infsub "github.com/subrewind/subrewind/internal/infrastructure/subtitle"
 )
+
+// extensionPathOverride lets a single test point the extension download at a
+// zip (see extension_test.go). Empty = the endpoint answers 404, which is also
+// the default: the other tests do not care about the package and must not
+// change with whatever zip happens to be on the machine. Tests never run in
+// parallel, so a package-level override is safe.
+var extensionPathOverride string
 
 // newTestServer builds a fully wired test server (temporary database, real clock).
 func newTestServer(t *testing.T) (*Server, *application.App) {
@@ -95,7 +103,13 @@ func newTestServerWithDBAndCORS(t *testing.T, clock domain.Clock, corsOrigins []
 		Settings:   infsq.NewSettingsRepository(db),
 		Searcher:   infsq.NewSearcher(db),
 		Themes:     infsq.NewThemeRepository(db),
-		Tx:         infsq.NewTxManager(db),
+		// The online-video repository and the platform adapters are wired like
+		// production (cmd/subrewind), so App.Capture / App.Online are built and
+		// the capture / list / delete endpoints run for real; the adapters also
+		// let search build the external link of an online hit.
+		Online:   infsq.NewOnlineRepository(db),
+		Adapters: platform.Adapters,
+		Tx:       infsq.NewTxManager(db),
 	}
 	hasher := infauth.NewArgon2Hasher()
 	issuer := infauth.NewJWTIssuer([]byte("test-secret-key-32-bytes-padding!"))
@@ -106,6 +120,7 @@ func newTestServerWithDBAndCORS(t *testing.T, clock domain.Clock, corsOrigins []
 	app := application.NewApp(repos, nil, nil, infsub.NewParser(), infsub.NewDetector(), hasher, issuer, clock, policy, 4)
 	authn := NewAuthenticator(app, "false", nil)
 	server := NewServer(app, authn, corsOrigins)
+	server.SetExtensionPath(extensionPathOverride)
 	mux := chi.NewRouter()
 	server.Register(mux)
 	server.router = mux

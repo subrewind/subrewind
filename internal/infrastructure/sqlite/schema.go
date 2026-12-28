@@ -26,9 +26,10 @@ func Open(path string) (*sql.DB, error) {
 }
 
 // migrations holds the versioned migrations; each version runs in its own
-// transaction and existing versions are never edited. v1 is the final shape of a
-// fresh database — this project does not reuse any legacy database file, so
-// there is no pre-v1 history to carry over.
+// transaction and existing versions are never edited. v1 is the account and
+// theme base — this project does not reuse any legacy database file, so there
+// is no pre-v1 history to carry over; v2 is the media library, subtitles, cues,
+// jobs and FTS5 indexes; v3 is the online-video storage.
 var migrations = []string{
 	`
 CREATE TABLE users (
@@ -253,7 +254,89 @@ CREATE TABLE jobs (
 );
 CREATE INDEX jobs_owner_state ON jobs(owner_id, state, created_at DESC);
 `,
+	// v3 adds the storage for online videos (schema v3). Three things:
+	// 1. online_videos: the platform identity of an online video. One row per
+	//    playback page part, pointing at its videos row; a repeated identity
+	//    (owner, platform, platform video id, part) is rejected by the unique
+	//    index — re-capturing is supposed to update the existing row, so a
+	//    duplicate would be a defect, not legitimate data.
+	// 2. subtitle_sets gains three display columns: label (track name),
+	//    auto_generated (whether the platform marked the track as generated) and
+	//    source_lang (the platform's raw tag, e.g. Bilibili ai-zh; lang stays the
+	//    normalised system code).
+	// 3. videos is rebuilt so that source's CHECK accepts 'online'. SQLite cannot
+	//    ALTER a CHECK constraint, hence create new → copy → drop → rename →
+	//    recreate the three indexes. jobs is untouched: 'lemmatize' is already
+	//    in its CHECK.
+	//
+	// The DROP TABLE videos below cascades: subtitle_candidates and
+	// subtitle_sets both reference videos with ON DELETE CASCADE, and with
+	// foreign keys enabled dropping a parent table performs an implicit
+	// DELETE FROM videos first — which would wipe every subtitle set and cue.
+	// This version is therefore listed in migrationsWithoutFK and runs with
+	// foreign keys switched off outside the transaction (PRAGMA foreign_keys is
+	// a no-op inside one); Migrate runs PRAGMA foreign_key_check afterwards.
+	// The data copy goes to videos_new before the drop, so no row is lost.
+	`
+CREATE TABLE online_videos (
+  video_id          INTEGER PRIMARY KEY REFERENCES videos(id) ON DELETE CASCADE,
+  owner_id          INTEGER NOT NULL,
+  platform          TEXT NOT NULL,
+  platform_video_id TEXT NOT NULL,
+  part              INTEGER NOT NULL DEFAULT 1,
+  page_url          TEXT NOT NULL,
+  title             TEXT,
+  created_at        TEXT NOT NULL
+);
+CREATE UNIQUE INDEX online_videos_identity
+  ON online_videos(owner_id, platform, platform_video_id, part);
+
+ALTER TABLE subtitle_sets ADD COLUMN label TEXT;
+ALTER TABLE subtitle_sets ADD COLUMN auto_generated INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE subtitle_sets ADD COLUMN source_lang TEXT;
+
+CREATE TABLE videos_new (
+  id           INTEGER PRIMARY KEY,
+  owner_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  directory_id INTEGER REFERENCES media_directories(id) ON DELETE CASCADE,
+  source       TEXT NOT NULL CHECK(source IN ('local','online')),
+  path         TEXT,
+  filename     TEXT NOT NULL,
+  size         INTEGER,
+  mtime_ms     INTEGER,
+  fingerprint  TEXT,
+  duration_ms  INTEGER,
+  container    TEXT,
+  video_codec  TEXT,
+  audio_codec  TEXT,
+  state        TEXT NOT NULL DEFAULT 'added'
+               CHECK(state IN ('added','unchanged','changed','moved','removed','unsupported')),
+  probe_error  TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+INSERT INTO videos_new (id, owner_id, directory_id, source, path, filename, size, mtime_ms, fingerprint,
+                        duration_ms, container, video_codec, audio_codec, state, probe_error, created_at, updated_at)
+SELECT id, owner_id, directory_id, source, path, filename, size, mtime_ms, fingerprint,
+       duration_ms, container, video_codec, audio_codec, state, probe_error, created_at, updated_at
+  FROM videos;
+DROP TABLE videos;
+ALTER TABLE videos_new RENAME TO videos;
+CREATE INDEX videos_owner_directory ON videos(owner_id, directory_id);
+CREATE INDEX videos_owner_path ON videos(owner_id, path);
+CREATE INDEX videos_owner_fingerprint ON videos(owner_id, fingerprint);
+`,
 }
+
+// migrationsWithoutFK lists the versions that must run with foreign keys
+// switched off, because they DROP a table that other tables reference with
+// ON DELETE CASCADE: with foreign keys on, SQLite treats DROP TABLE as an
+// implicit DELETE FROM first and the cascades would wipe the child rows.
+// PRAGMA foreign_keys is a no-op inside a transaction, so Migrate switches it
+// off before db.Begin and back on after commit (see runMigration). The pool is
+// capped at one connection (Open), so the PRAGMA lands on the only connection
+// there is and cannot race with other work.
+var migrationsWithoutFK = map[int]bool{3: true}
 
 // Migrate runs versioned migrations, recording the version both in the
 // schema_migrations table and in PRAGMA user_version. The table lets this
@@ -270,25 +353,83 @@ func Migrate(db *sql.DB) error {
 		return err
 	}
 	for v := current + 1; v <= len(migrations); v++ {
-		tx, err := db.Begin()
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(migrations[v-1]); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("migration v%d: %w", v, err)
-		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, datetime('now'))`, v); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("record migration v%d: %w", v, err)
-		}
-		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v)); err != nil {
-			_ = tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
+		if err := runMigration(db, v); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// runMigration applies migration v in its own transaction and records it. A
+// version listed in migrationsWithoutFK runs with foreign keys disabled on the
+// connection: switched off before Begin (the PRAGMA is a no-op inside a
+// transaction), switched back on after the transaction ends — whether it
+// committed or not, so a failed migration never leaves foreign keys off — and
+// followed by PRAGMA foreign_key_check, which must return no row.
+func runMigration(db *sql.DB, v int) error {
+	withoutFK := migrationsWithoutFK[v]
+	if withoutFK {
+		if _, err := db.Exec(`PRAGMA foreign_keys = OFF`); err != nil {
+			return fmt.Errorf("disable foreign keys for migration v%d: %w", v, err)
+		}
+	}
+	err := applyMigration(db, v)
+	if withoutFK {
+		// Switch foreign keys back on whatever happened above: an error here is
+		// reported after the migration's own error, which is the more useful one.
+		if _, fkErr := db.Exec(`PRAGMA foreign_keys = ON`); fkErr != nil && err == nil {
+			err = fmt.Errorf("re-enable foreign keys after migration v%d: %w", v, fkErr)
+		}
+		if err == nil {
+			if violations, checkErr := foreignKeyViolations(db); checkErr != nil {
+				err = fmt.Errorf("foreign_key_check after migration v%d: %w", v, checkErr)
+			} else if len(violations) > 0 {
+				err = fmt.Errorf("migration v%d left %d foreign key violation(s): %v", v, len(violations), violations)
+			}
+		}
+	}
+	return err
+}
+
+// applyMigration runs the migration's SQL and its bookkeeping in one
+// transaction, rolling back on any error.
+func applyMigration(db *sql.DB, v int) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(migrations[v-1]); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("migration v%d: %w", v, err)
+	}
+	if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, datetime('now'))`, v); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("record migration v%d: %w", v, err)
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v)); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+// foreignKeyViolations returns one entry per row PRAGMA foreign_key_check
+// reports, as "table:rowid→parent".
+func foreignKeyViolations(db *sql.DB) ([]string, error) {
+	rows, err := db.Query(`SELECT "table", rowid, parent FROM pragma_foreign_key_check`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var table string
+		var rowid sql.NullInt64
+		var parent sql.NullString
+		if err := rows.Scan(&table, &rowid, &parent); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("%s:%d→%s", table, rowid.Int64, parent.String))
+	}
+	return out, rows.Err()
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/subrewind/subrewind/internal/domain/identity"
 	"github.com/subrewind/subrewind/internal/domain/indexing"
 	"github.com/subrewind/subrewind/internal/domain/library"
+	"github.com/subrewind/subrewind/internal/domain/online"
 	"github.com/subrewind/subrewind/internal/domain/search"
 	"github.com/subrewind/subrewind/internal/domain/settings"
 	"github.com/subrewind/subrewind/internal/domain/theme"
@@ -52,6 +53,13 @@ type App struct {
 	// It is likewise not built in NewApp: wiring injects it via SetTTS. Left
 	// nil, the speak endpoint answers 422 tts_not_configured.
 	TTS *TTSService
+	// Capture is the online-video subtitle capture use case and Online the
+	// online-video list / delete use case. Both are built in NewApp only when
+	// Repos.Online is non-nil: left nil they mean the capability is not
+	// assembled (no online repository in this wiring), and the interface layer
+	// must answer accordingly rather than dereference them.
+	Capture *CaptureService
+	Online  *OnlineService
 
 	// Repos aggregates repositories. The interfaces layer never touches it (it
 	// goes through the use-case fields above); the runner stages use it
@@ -74,12 +82,17 @@ type App struct {
 
 // SetLogger injects the logger (at wiring time, before Start). An already built
 // TTS service is updated too: SetTTS and SetLogger may run in either order, so
-// both assign it and whichever comes last takes effect.
+// both assign it and whichever comes last takes effect. Capture is optional
+// like TTS (built only with Repos.Online) and logs the lemma catch-up failures
+// of a stored capture through it.
 func (a *App) SetLogger(l *slog.Logger) {
 	a.logger = l
 	a.Users.SetLogger(l)
 	if a.TTS != nil {
 		a.TTS.logger = l
+	}
+	if a.Capture != nil {
+		a.Capture.SetLogger(l)
 	}
 }
 
@@ -136,7 +149,24 @@ type Repos struct {
 	// Themes is the theme repository; nil means this wiring ships no theme
 	// capability (ThemeService methods return ErrUnsupported).
 	Themes theme.Repository
-	Tx     domain.TxManager
+	// Online is the online-video repository; nil means this wiring ships no
+	// online-video capability (App.Capture and App.Online stay nil).
+	Online online.VideoRepository
+	// Adapters is the platform registry (recognises playback page URLs, builds
+	// them back with a time position); nil means no online hit gets a URL and
+	// no page URL is ever recognised.
+	Adapters PlatformRegistry
+	Tx       domain.TxManager
+}
+
+// PlatformRegistry is the platform lookup the application layer needs: it
+// recognises a playback page URL (returning the Ref and the platform name) and
+// hands out an adapter by platform name. The infrastructure registry
+// (platform.Registry) satisfies it; the application layer never imports
+// infrastructure, so the interface is declared here.
+type PlatformRegistry interface {
+	Parse(pageURL string) (online.Ref, string, bool)
+	Get(platform string) (online.Adapter, bool)
 }
 
 // NewApp wires the application layer. prober/extractor/parser/detector are the
@@ -183,11 +213,21 @@ func NewApp(repos *Repos, prober library.Prober, extractor indexing.SubtitleExtr
 	app.Videos = NewVideoService(repos.Videos)
 	app.Subtitles = NewSubtitleService(repos.Sets, repos.Candidates, repos.Videos, clock, repos.Tx, app.Jobs)
 	app.Cues = NewCueService(repos.Cues, repos.Sets)
-	app.Search = NewSearchService(repos.Searcher, app.Settings)
+	app.Search = NewSearchService(repos.Searcher, app.Settings, repos.Adapters)
 	app.Stream = NewStreamService(repos.Videos)
 	app.VTT = NewVTTService(repos.Cues, repos.Sets, repos.Videos)
 	// The play ticket can issue the original tier right away (no ffmpeg); the
 	// window sessions are injected by SetPlayback.
 	app.Playback = NewPlaybackService(repos.Videos, nil)
+	// Online videos are an optional capability: without Repos.Online the use
+	// cases are not built (nil), and the interface layer must check for nil
+	// rather than wire routes that would dereference them. Capture shares the
+	// wiring's subtitle parser and the JobService built above (lemma catch-up
+	// after a capture).
+	if repos.Online != nil {
+		app.Capture = NewCaptureService(repos.Online, repos.Sets, repos.Cues, repos.Tx,
+			repos.Adapters, parser, app.Jobs, clock)
+		app.Online = NewOnlineService(repos.Online, repos.Sets, repos.Adapters)
+	}
 	return app
 }

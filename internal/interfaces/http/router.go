@@ -20,6 +20,11 @@ type Server struct {
 	cors     *cors // nil = cross-origin disabled (empty corsOrigins)
 	docsHTML string
 	router   chi.Router // for test injection
+	// extensionPath is the browser extension package (zip) served by
+	// GET /extension/download; empty = the endpoint answers 404. Injected at
+	// wiring time with SetExtensionPath; the package is optional, so a missing
+	// one never prevents startup.
+	extensionPath string
 	// logger records HTTP-layer events (500s, recovered panics, the access log);
 	// nil discards them, see errorLogger.
 	logger *slog.Logger
@@ -43,19 +48,26 @@ func (s *Server) SetLogger(l *slog.Logger) {
 	}
 }
 
+// SetExtensionPath injects the browser extension package path for
+// GET /extension/download (at wiring time, before Register). An empty path, or
+// one whose file is missing, is not an error: the endpoint simply answers 404.
+func (s *Server) SetExtensionPath(path string) {
+	s.extensionPath = path
+}
+
 // Register registers every route (all contract paths plus /api/docs).
 //
 // Register only orchestrates auth grouping and mounting. The route entries of
 // each domain live in the mountXxx functions of the corresponding handler files
 // (mountIdentity / mountLibrary / mountJobs / mountVideos / mountSubtitles /
-// mountCues / mountSearch / mountSettings / mountThemes / mountGrammar /
-// mountTTS); new routes are added there, not here. Handlers that can fail are
-// handlerFuncs mounted through s.wrap, which answers a returned error via
-// writeError; only handlers that never fail (openapi.yaml, docs) are plain
-// http.HandlerFuncs.
+// mountCues / mountSearch / mountSettings / mountThemes / mountOnline /
+// mountGrammar / mountTTS / mountExtension); new routes are added there, not
+// here. Handlers that can fail are handlerFuncs mounted through s.wrap, which
+// answers a returned error via writeError; only handlers that never fail
+// (openapi.yaml, docs) are plain http.HandlerFuncs.
 //
 // The three auth surfaces are separate chi subrouters:
-//   - root: fully anonymous (openapi.yaml, docs);
+//   - root: fully anonymous (openapi.yaml, docs, the extension download);
 //   - public: optional auth — no token passes, and a broken token also passes with
 //     owner=0 (the login page must open). Only system-info uses it today; it
 //     returns no owner-scoped fields. Contract security: [] means "not enforced";
@@ -98,6 +110,7 @@ func (s *Server) Register(r chi.Router) {
 	r.Group(func(root chi.Router) {
 		root.Get("/api/v1/openapi.yaml", s.handleOpenAPI)
 		root.Get("/api/docs", s.handleDocs)
+		s.mountExtension(root)
 	})
 
 	r.Group(func(pub chi.Router) {
@@ -119,6 +132,7 @@ func (s *Server) Register(r chi.Router) {
 			s.mountSearch(authed)
 			s.mountSettings(authed)
 			s.mountThemes(authed)
+			s.mountOnline(authed)
 			s.mountGrammar(authed)
 			s.mountTTS(authed)
 		})

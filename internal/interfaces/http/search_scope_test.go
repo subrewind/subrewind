@@ -104,11 +104,16 @@ func TestSearchScopeDefaults(t *testing.T) {
 }
 
 // directoryIds absent = unrestricted; explicitly empty = the empty set (every
-// video excluded). Before the fix splitInts("") turned both into nil, and this
-// case would fail because the empty string matched everything.
+// local video excluded). Since contract 1.2.0 the scope is directories ∪
+// (online videos when includeOnline=true), and includeOnline defaults to true,
+// so "&directoryIds=" alone is the legal scope "online videos only" and answers
+// 200. The 422 branch is "the scope is empty": an empty directory set together
+// with includeOnline=false, which is what this test must keep locked down.
+// Before the fix splitInts("") turned both shapes into nil, and the empty
+// string matched everything.
 func TestSearchScopeExplicitEmptyDirectoryIds(t *testing.T) {
 	f := newSearchScopeFixture(t)
-	status, ids, body := f.videoIDs("&directoryIds=")
+	status, ids, body := f.videoIDs("&directoryIds=&includeOnline=false")
 	if status != http.StatusUnprocessableEntity {
 		t.Fatalf("status = %d, want 422 for an empty scope (body %v)", status, body)
 	}
@@ -158,17 +163,16 @@ func TestSearchScopeRejectsMalformedValues(t *testing.T) {
 	}
 }
 
-// The hit DTO is exactly the contract's SearchHit: no source / platform / links.
+// The hit DTO is exactly the contract's SearchHit (1.2.0), including the
+// online-video fields: every hit carries source / platform / links. On a local
+// hit source is "local", platform is null (not an empty string) and
+// links.external is null — links holds nothing else, the local playback links
+// are not part of this contract.
 func TestSearchHitDTOShape(t *testing.T) {
 	f := newSearchScopeFixture(t)
 	rec, body := doJSON(t, f.s.router, "GET", "/api/v1/search?q=http+scope+probe&mode=exact&directoryIds=1", f.token, nil, nil, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d", rec.Code)
-	}
-	for _, gone := range []string{"source", "platform", "links"} {
-		if _, ok := body[gone]; ok {
-			t.Errorf("response must not carry %s: %v", gone, body)
-		}
 	}
 	for _, want := range []string{"items", "truncated", "lemmaDegraded"} {
 		if _, ok := body[want]; !ok {
@@ -180,14 +184,47 @@ func TestSearchHitDTOShape(t *testing.T) {
 		t.Fatalf("items = %v", body)
 	}
 	hit := items[0].(map[string]any)
-	for _, gone := range []string{"source", "platform", "links"} {
-		if _, ok := hit[gone]; ok {
-			t.Errorf("hit must not carry %s: %v", gone, hit)
-		}
-	}
-	for _, want := range []string{"cueId", "videoId", "videoFilename", "directoryAlias", "setId", "startMs", "endMs", "text", "highlights"} {
+	for _, want := range []string{"cueId", "videoId", "videoFilename", "directoryAlias", "setId", "startMs", "endMs", "text", "highlights", "source", "platform", "links"} {
 		if _, ok := hit[want]; !ok {
 			t.Errorf("hit must carry %s: %v", want, hit)
+		}
+	}
+	if hit["source"] != "local" {
+		t.Errorf("local hit source = %v, want \"local\"", hit["source"])
+	}
+	if hit["platform"] != nil {
+		t.Errorf("local hit platform = %v, want null", hit["platform"])
+	}
+	links, ok := hit["links"].(map[string]any)
+	if !ok {
+		t.Fatalf("links must be an object: %v", hit["links"])
+	}
+	if len(links) != 1 {
+		t.Errorf("links must hold exactly external: %v", links)
+	}
+	if _, ok := links["external"]; !ok {
+		t.Errorf("links must carry the external key: %v", links)
+	}
+	if links["external"] != nil {
+		t.Errorf("local hit links.external = %v, want null (no half-built address)", links["external"])
+	}
+}
+
+// includeOnline: absent = included (nil); present, only true / false (any
+// case) are accepted. Anything else is 422 validation_failed and is never
+// silently treated as the default.
+func TestSearchIncludeOnlineParsing(t *testing.T) {
+	f := newSearchScopeFixture(t)
+	for _, v := range []string{"true", "false", "True", "FALSE"} {
+		status, _, body := f.videoIDs("&includeOnline=" + v)
+		if status != http.StatusOK {
+			t.Errorf("includeOnline=%s: status = %d, want 200 (body %v)", v, status, body)
+		}
+	}
+	for _, v := range []string{"1", "0", "t", "f", "yes", ""} {
+		rec, body := doJSON(t, f.s.router, "GET", "/api/v1/search?q=http+scope+probe&mode=exact&includeOnline="+v, f.token, nil, nil, nil)
+		if rec.Code != http.StatusUnprocessableEntity || body["code"] != "validation_failed" {
+			t.Errorf("includeOnline=%q: got %d %v, want 422 validation_failed", v, rec.Code, body)
 		}
 	}
 }
