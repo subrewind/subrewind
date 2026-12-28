@@ -47,6 +47,21 @@ type systemInfoDTO struct {
 	ServerVersion    string   `json:"serverVersion"`
 	UserBootstrapped bool     `json:"userBootstrapped"`
 	Languages        []string `json:"languages"`
+	// LemmaProcessor / LemmaProcessorMismatch are per-user: the lemmaProcessor
+	// setting lives in user_settings, so an anonymous request (owner 0) gets
+	// empty values rather than another user's identity.
+	LemmaProcessor         string `json:"lemmaProcessor,omitempty"`
+	LemmaProcessorMismatch bool   `json:"lemmaProcessorMismatch,omitempty"`
+	// LemmaIndex is omitted while progress is unknown (no registered language).
+	LemmaIndex *lemmaIndexDTO `json:"lemmaIndex,omitempty"`
+}
+
+// lemmaIndexDTO is the lemma index progress: how many cues need lemmatization
+// and how many are done. The web client turns it into a percentage while the
+// index is being built.
+type lemmaIndexDTO struct {
+	Total int64 `json:"total"`
+	Done  int64 `json:"done"`
 }
 
 // mountIdentity wires the identity routes. Account creation and login must stay
@@ -60,17 +75,29 @@ func (s *Server) mountIdentity(anon, authed chi.Router) {
 	authed.Delete("/tokens", s.wrap(s.handleDeleteTokens))
 }
 
+// handleSystemInfo answers the anonymous system-info surface (optional auth via
+// the Public middleware): owner-independent fields always, the per-user lemma
+// fields only when a valid token is present.
 func (s *Server) handleSystemInfo(w http.ResponseWriter, r *http.Request) error {
-	info, err := s.app.System.Info(r.Context())
+	// InfoFor is Info plus the per-user lemma fields. On the public surface a
+	// missing or broken token arrives as owner 0, which simply has no settings,
+	// so the anonymous response carries the owner-independent part only.
+	info, err := s.app.System.InfoFor(r.Context(), ownerOf(r))
 	if err != nil {
 		return err
 	}
-	return writeJSON(w, http.StatusOK, systemInfoDTO{
-		ContractVersion:  info.ContractVersion,
-		ServerVersion:    info.ServerVersion,
-		UserBootstrapped: info.UserBootstrapped,
-		Languages:        info.Languages,
-	})
+	dto := systemInfoDTO{
+		ContractVersion:        info.ContractVersion,
+		ServerVersion:          info.ServerVersion,
+		UserBootstrapped:       info.UserBootstrapped,
+		Languages:              info.Languages,
+		LemmaProcessor:         info.LemmaProcessor,
+		LemmaProcessorMismatch: info.LemmaProcessorMismatch,
+	}
+	if info.LemmaIndexKnown {
+		dto.LemmaIndex = &lemmaIndexDTO{Total: info.LemmaIndexTotal, Done: info.LemmaIndexDone}
+	}
+	return writeJSON(w, http.StatusOK, dto)
 }
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, r *http.Request) {

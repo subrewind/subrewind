@@ -54,6 +54,12 @@ func (specificInvalid) Unwrap() error   { return ErrInvalid }
 // invalidBecause builds an error carrying reason that still matches ErrInvalid.
 func invalidBecause(reason string) error { return specificInvalid{reason: reason} }
 
+// InvalidBecause is the exported form of invalidBecause: use cases outside this
+// package raise ErrInvalid with a field-specific message (the response body
+// carries it, and a caller bypassing the UI can act on it — requirement §4.1.6).
+// The status code and "code" stay validation_failed / 422.
+func InvalidBecause(reason string) error { return invalidBecause(reason) }
+
 // TxManager abstracts the application layer's transaction boundary;
 // infrastructure provides the implementation (see sqlite.TxManager).
 //

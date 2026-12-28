@@ -74,6 +74,185 @@ CREATE TABLE themes (
 );
 CREATE UNIQUE INDEX themes_owner_name ON themes(owner_id, name COLLATE NOCASE);
 `,
+	// v2 is the final shape of the media library, subtitles, cues, jobs and the
+	// FTS5 indexes. All tables are new; v1 tables are not touched.
+	`
+-- index_scope is a boolean flag stored as 0/1: search only covers videos whose
+-- directory has both enabled = 1 and index_scope = 1. Rows of other owners are
+-- never reachable: every media query filters by owner_id, and directory_id /
+-- video_id reference only ids the same owner can see.
+CREATE TABLE media_directories (
+  id             INTEGER PRIMARY KEY,
+  owner_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  path           TEXT NOT NULL,
+  host_path_hint TEXT,
+  alias          TEXT,
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  index_scope    INTEGER NOT NULL DEFAULT 1,
+  sort_order     INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE UNIQUE INDEX media_directories_owner_path ON media_directories(owner_id, path);
+
+-- Only local files are indexed. The source column is kept (not dropped) because
+-- several code paths still guard on source != 'local'; no other value can be
+-- written.
+-- state is the scanner's view of the row relative to the file system, not a
+-- user-facing status: added / unchanged / changed / moved / removed /
+-- unsupported.
+CREATE TABLE videos (
+  id           INTEGER PRIMARY KEY,
+  owner_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  directory_id INTEGER REFERENCES media_directories(id) ON DELETE CASCADE,
+  source       TEXT NOT NULL CHECK(source IN ('local')),
+  path         TEXT,
+  filename     TEXT NOT NULL,
+  size         INTEGER,
+  mtime_ms     INTEGER,
+  fingerprint  TEXT,
+  duration_ms  INTEGER,
+  container    TEXT,
+  video_codec  TEXT,
+  audio_codec  TEXT,
+  state        TEXT NOT NULL DEFAULT 'added'
+               CHECK(state IN ('added','unchanged','changed','moved','removed','unsupported')),
+  probe_error  TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+CREATE INDEX videos_owner_directory ON videos(owner_id, directory_id);
+CREATE INDEX videos_owner_path ON videos(owner_id, path);
+CREATE INDEX videos_owner_fingerprint ON videos(owner_id, fingerprint);
+
+-- A candidate is one subtitle source bound to a video. kind 'uploaded' is
+-- reserved: nothing writes it today, the slot is kept so user uploads do not
+-- need a schema change later.
+-- There is deliberately no unique index on (video_id, kind, path, stream_index):
+-- the application layer owns candidate identity and resolves duplicates itself.
+CREATE TABLE subtitle_candidates (
+  id             INTEGER PRIMARY KEY,
+  owner_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  video_id       INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  lang           TEXT,
+  kind           TEXT NOT NULL CHECK(kind IN ('external','embedded','uploaded')),
+  path           TEXT,
+  stream_index   INTEGER,
+  format         TEXT NOT NULL,
+  title          TEXT,
+  size           INTEGER,
+  mtime_ms       INTEGER,
+  source_changed INTEGER NOT NULL DEFAULT 0,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX subtitle_candidates_video ON subtitle_candidates(video_id, lang);
+
+-- A set is the imported, searchable subtitle of one language for one video,
+-- derived from one candidate (source_candidate_id). import_state tracks that
+-- derivation; excluded rows are hidden from search but keep their cues.
+-- At most one set per (video, lang) and at most one default set per video.
+CREATE TABLE subtitle_sets (
+  id                  INTEGER PRIMARY KEY,
+  owner_id            INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  video_id            INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+  lang                TEXT NOT NULL,
+  source_candidate_id INTEGER REFERENCES subtitle_candidates(id) ON DELETE SET NULL,
+  offset_ms           INTEGER NOT NULL DEFAULT 0,
+  is_default          INTEGER NOT NULL DEFAULT 0,
+  excluded            INTEGER NOT NULL DEFAULT 0,
+  import_state        TEXT NOT NULL DEFAULT 'pending'
+                      CHECK(import_state IN ('pending','imported','failed')),
+  import_error        TEXT,
+  imported_at         TEXT,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);
+CREATE UNIQUE INDEX subtitle_sets_video_lang ON subtitle_sets(video_id, lang);
+CREATE UNIQUE INDEX subtitle_sets_default ON subtitle_sets(video_id) WHERE is_default = 1;
+
+CREATE TABLE cues (
+  id         INTEGER PRIMARY KEY,
+  set_id     INTEGER NOT NULL REFERENCES subtitle_sets(id) ON DELETE CASCADE,
+  start_ms   INTEGER NOT NULL,
+  end_ms     INTEGER NOT NULL,
+  text       TEXT NOT NULL,
+  lemma_text TEXT,
+  lemma_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX cues_set_start ON cues(set_id, start_ms, id);
+
+-- Both FTS tables are external-content indexes over cues: the indexed text
+-- lives in cues.text / cues.lemma_text, the FTS tables hold only the index.
+-- They are kept in sync by the cues triggers below and must be maintained
+-- symmetrically (every insert has a matching delete) or the index corrupts.
+CREATE VIRTUAL TABLE cue_fts USING fts5(
+  text, tokenize = "unicode61 remove_diacritics 2 tokenchars ''''",
+  content = 'cues', content_rowid = 'id'
+);
+CREATE VIRTUAL TABLE cue_lemma_fts USING fts5(
+  lemma_text, tokenize = 'unicode61',
+  content = 'cues', content_rowid = 'id'
+);
+
+CREATE TRIGGER cues_ai AFTER INSERT ON cues BEGIN
+  INSERT INTO cue_fts(rowid, text) VALUES (new.id, new.text);
+  INSERT INTO cue_lemma_fts(rowid, lemma_text)
+    SELECT new.id, new.lemma_text WHERE new.lemma_text IS NOT NULL;
+END;
+
+CREATE TRIGGER cues_ad AFTER DELETE ON cues BEGIN
+  INSERT INTO cue_fts(cue_fts, rowid, text) VALUES('delete', old.id, old.text);
+  INSERT INTO cue_lemma_fts(cue_lemma_fts, rowid, lemma_text)
+    SELECT 'delete', old.id, old.lemma_text WHERE old.lemma_text IS NOT NULL;
+END;
+
+-- Changing the text of a cue requires clearing lemma_text: the lemmas belong to
+-- the previous text and would make lemma search hit the wrong content. The
+-- update is rejected up front (BEFORE) instead of silently dropping the index
+-- entry in an AFTER trigger: doing the latter leaves a row that still carries a
+-- lemma_text with no matching index entry, and the next update tries to delete
+-- an entry that does not exist — in external content mode that has been
+-- observed to corrupt the index ("database disk image is malformed").
+CREATE TRIGGER cues_bu_lemma BEFORE UPDATE OF text ON cues
+WHEN old.text IS NOT new.text AND new.lemma_text IS NOT NULL
+BEGIN
+  SELECT RAISE(ABORT, 'cue text changed without clearing lemma_text');
+END;
+
+-- Pure symmetric maintenance: delete the old entry when non-empty, insert the
+-- new one when non-empty.
+CREATE TRIGGER cues_au AFTER UPDATE OF text, lemma_text ON cues BEGIN
+  INSERT INTO cue_fts(cue_fts, rowid, text)
+    SELECT 'delete', old.id, old.text WHERE old.text IS NOT new.text;
+  INSERT INTO cue_fts(rowid, text)
+    SELECT new.id, new.text WHERE old.text IS NOT new.text;
+  INSERT INTO cue_lemma_fts(cue_lemma_fts, rowid, lemma_text)
+    SELECT 'delete', old.id, old.lemma_text WHERE old.lemma_text IS NOT NULL;
+  INSERT INTO cue_lemma_fts(rowid, lemma_text)
+    SELECT new.id, new.lemma_text WHERE new.lemma_text IS NOT NULL;
+END;
+
+-- scope names what a job applies to (e.g. a directory id or a set id); its
+-- format depends on type and is interpreted by the job handler.
+CREATE TABLE jobs (
+  id          INTEGER PRIMARY KEY,
+  owner_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  type        TEXT NOT NULL CHECK(type IN ('scan','reindex','rebuild-lemma','remove-directory','lemmatize')),
+  scope       TEXT,
+  state       TEXT NOT NULL DEFAULT 'queued'
+              CHECK(state IN ('queued','running','succeeded','failed','cancelled','interrupted')),
+  progress    REAL,
+  detail      TEXT,
+  error       TEXT,
+  created_at  TEXT NOT NULL,
+  started_at  TEXT,
+  finished_at TEXT
+);
+CREATE INDEX jobs_owner_state ON jobs(owner_id, state, created_at DESC);
+`,
 }
 
 // Migrate runs versioned migrations, recording the version both in the

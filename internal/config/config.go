@@ -23,6 +23,35 @@ type Config struct {
 	LogFile        string
 	CookieSecure   string // auto/true/false
 	TrustedProxies []string
+	// FFmpeg / FFprobe are the executables used to probe media files, extract
+	// embedded subtitle streams and run HLS window sessions
+	// (SUBREWIND_FFMPEG / SUBREWIND_FFPROBE, default "ffmpeg" / "ffprobe").
+	// The original playback tier needs neither: only scanning, embedded subtitle
+	// extraction and the windowed tiers do.
+	FFmpeg          string
+	FFprobe         string
+	ScanConcurrency int
+	// StreamIdleTimeout ends an HLS window session after this long without any
+	// request: the ffmpeg process is killed and the session directory removed
+	// (SUBREWIND_STREAM_IDLE_TIMEOUT, default 30s).
+	StreamIdleTimeout time.Duration
+	// StreamMaxSessions caps the concurrently running HLS window sessions
+	// (ffmpeg processes); further play requests are refused with 503
+	// too_many_streams plus Retry-After, which is retryable
+	// (SUBREWIND_STREAM_MAX_SESSIONS, default 2, 1–64).
+	StreamMaxSessions int
+	// StreamReadAheadSec bounds how far ahead a transcoding session may read
+	// (seconds): past that point ffmpeg reads the source at real-time speed, so
+	// an unattended session does not keep the CPU busy
+	// (SUBREWIND_STREAM_READAHEAD, default 30, >= 1).
+	StreamReadAheadSec int
+	// HardwareAcceleration selects the transcoding tier's encoder
+	// (none / qsv / vaapi / nvenc / videotoolbox), default none (software
+	// libx264) (SUBREWIND_HWACCEL).
+	HardwareAcceleration string
+	// HWAccelDevice is the device node used by qsv / vaapi
+	// (SUBREWIND_HWACCEL_DEVICE, default /dev/dri/renderD128).
+	HWAccelDevice string
 	// TokenTTL is the token lifetime; TokenRenewAfter is the renewal interval
 	// (once a still-valid token is this old since issue, a new one is issued).
 	// The difference is the remaining life of the token in hand when the last
@@ -55,9 +84,53 @@ func Load() (*Config, error) {
 		LogLevel:              getenv("SUBREWIND_LOG_LEVEL", "info"),
 		LogFile:               os.Getenv("SUBREWIND_LOG_FILE"),
 		CookieSecure:          getenv("SUBREWIND_COOKIE_SECURE", "auto"),
+		FFmpeg:                getenv("SUBREWIND_FFMPEG", "ffmpeg"),
+		FFprobe:               getenv("SUBREWIND_FFPROBE", "ffprobe"),
+		ScanConcurrency:       4,
+		StreamIdleTimeout:     30 * time.Second,
+		StreamMaxSessions:     2,
+		StreamReadAheadSec:    30,
+		HWAccelDevice:         getenv("SUBREWIND_HWACCEL_DEVICE", "/dev/dri/renderD128"),
 		TokenTTL:              336 * time.Hour, // 14 days
 		TokenRenewAfter:       24 * time.Hour,
 		LanguageServicePython: getenv("SUBREWIND_LANGUAGESERVICE_PYTHON", "python3"),
+	}
+	if v := os.Getenv("SUBREWIND_STREAM_IDLE_TIMEOUT"); v != "" {
+		d, err := parseSecondsOrDuration(v)
+		if err != nil || d < time.Second {
+			return nil, fmt.Errorf("SUBREWIND_STREAM_IDLE_TIMEOUT: %q", v)
+		}
+		c.StreamIdleTimeout = d
+	}
+	if v := os.Getenv("SUBREWIND_STREAM_MAX_SESSIONS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 64 {
+			return nil, fmt.Errorf("SUBREWIND_STREAM_MAX_SESSIONS: %q", v)
+		}
+		c.StreamMaxSessions = n
+	}
+	if v := os.Getenv("SUBREWIND_STREAM_READAHEAD"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("SUBREWIND_STREAM_READAHEAD: %q", v)
+		}
+		c.StreamReadAheadSec = n
+	}
+	// Hardware acceleration defaults to none. A misspelling is a configuration
+	// error rather than a silent fallback to software encoding, which would let
+	// the user believe acceleration is in effect.
+	switch h := strings.ToLower(strings.TrimSpace(getenv("SUBREWIND_HWACCEL", "none"))); h {
+	case "none", "qsv", "vaapi", "nvenc", "videotoolbox":
+		c.HardwareAcceleration = h
+	default:
+		return nil, fmt.Errorf("SUBREWIND_HWACCEL: %q", h)
+	}
+	if v := os.Getenv("SUBREWIND_SCAN_CONCURRENCY"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 64 {
+			return nil, fmt.Errorf("SUBREWIND_SCAN_CONCURRENCY: %q", v)
+		}
+		c.ScanConcurrency = n
 	}
 	if v := os.Getenv("SUBREWIND_TOKEN_TTL"); v != "" {
 		d, err := parseDaysOrDuration(v)
@@ -151,6 +224,17 @@ func getenv(key, def string) string {
 		return v
 	}
 	return def
+}
+
+// parseSecondsOrDuration extends time.ParseDuration with a bare number meaning
+// seconds: "45", "45s" and "1m" all work. Timeouts are most naturally written
+// in seconds, and requiring "45s" would offload the implementation's limitation
+// onto the user.
+func parseSecondsOrDuration(s string) (time.Duration, error) {
+	if n, err := strconv.ParseFloat(s, 64); err == nil {
+		return time.Duration(n * float64(time.Second)), nil
+	}
+	return time.ParseDuration(s)
 }
 
 // parseDaysOrDuration extends time.ParseDuration with a day unit: "14d", "1.5d".

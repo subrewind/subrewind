@@ -9,7 +9,10 @@ import (
 
 // Every default value must be a legal one: LoadMap falls back to Defaults, and
 // a default that failed Validate would mean the service starts up holding an
-// "illegal" setting.
+// "illegal" setting. Every writable key must also have a default (a missing
+// entry makes LoadMap return an empty string for users who never set it), and
+// the read-only lemmaProcessor must not — it has no meaningful default until
+// the rebuild-lemma job writes it.
 func TestDefaultsAreValidAndWritable(t *testing.T) {
 	for k, v := range Defaults {
 		if !Writable(k) {
@@ -19,32 +22,48 @@ func TestDefaultsAreValidAndWritable(t *testing.T) {
 			t.Errorf("default value of %s must validate: %q", k, v)
 		}
 	}
-	// Every whitelisted key needs a default (a missing entry makes LoadMap return
-	// an empty string for users who never set it).
-	for _, k := range []Key{KeyTTSURL, KeyTTSCacheMaxMB} {
+	// Defaults is exactly the writable set: one more is an un-trimmed feature,
+	// one fewer is a lost feature.
+	for _, k := range []Key{KeyTargetLanguage, KeyScanAutoNext, KeyScanQuickFP, KeyScanEmbedded, KeyScanRescan,
+		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB} {
 		if _, ok := Defaults[k]; !ok {
 			t.Errorf("key %s missing from Defaults", k)
 		}
 	}
-	if Defaults[KeyTTSCacheMaxMB] != "1024" {
-		t.Errorf("tts.cacheMaxMB default = %q, want 1024", Defaults[KeyTTSCacheMaxMB])
+	if _, ok := Defaults[KeyLemmaProcessor]; ok {
+		t.Errorf("%s is read-only and must not have a default", KeyLemmaProcessor)
 	}
-	// The whitelist is exactly these three keys: one more is an un-trimmed
-	// feature, one fewer is a lost feature.
-	if len(Defaults) != 3 {
-		t.Errorf("Defaults has %d keys, want 3: %v", len(Defaults), Defaults)
+	if len(Defaults) != 9 {
+		t.Errorf("Defaults has %d keys, want 9: %v", len(Defaults), Defaults)
+	}
+	want := map[Key]string{
+		KeyTargetLanguage:      "en",
+		KeyScanAutoNext:        "true",
+		KeyScanQuickFP:         "false",
+		KeyScanEmbedded:        "false",
+		KeyScanRescan:          "off",
+		KeyScanImportLanguages: "target",
+		KeySearchMode:          "lemma",
+		KeyTTSURL:              "",
+		KeyTTSCacheMaxMB:       "1024",
+	}
+	for k, v := range want {
+		if Defaults[k] != v {
+			t.Errorf("default of %s = %q, want %q", k, Defaults[k], v)
+		}
 	}
 }
 
 func TestWritable(t *testing.T) {
-	for _, k := range []Key{KeyTargetLanguage, KeyTTSURL, KeyTTSCacheMaxMB} {
+	for _, k := range []Key{KeyTargetLanguage, KeyScanAutoNext, KeyScanQuickFP, KeyScanEmbedded, KeyScanRescan,
+		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB} {
 		if !Writable(k) {
 			t.Errorf("%s must be writable", k)
 		}
 	}
-	// Keys removed during the scope cut, sub-paths, and the empty key must all be
-	// unwritable.
-	for _, k := range []Key{"scan.autoNext", "search.defaultMode", "export.path", "lemmaProcessor", "tts.voice", "tts.url.x", ""} {
+	// The read-only key, keys removed during the scope cut, sub-paths, and the
+	// empty key must all be unwritable.
+	for _, k := range []Key{KeyLemmaProcessor, "export.path", "export.autoGenerate", "tts.voice", "tts.url.x", "scan.importlanguages", ""} {
 		if Writable(k) {
 			t.Errorf("%q must not be writable", k)
 		}
@@ -58,6 +77,100 @@ func TestValidateTargetLanguage(t *testing.T) {
 	for _, v := range []string{"fr", "zh", "", "EN"} {
 		if Validate(KeyTargetLanguage, v) {
 			t.Errorf("targetLanguage=%q must be invalid", v)
+		}
+	}
+}
+
+// The three boolean scan keys share one rule: only the exact literals.
+func TestValidateScanBooleans(t *testing.T) {
+	for _, k := range []Key{KeyScanAutoNext, KeyScanQuickFP, KeyScanEmbedded} {
+		for _, v := range []string{"true", "false"} {
+			if !Validate(k, v) {
+				t.Errorf("%s=%q must be valid", k, v)
+			}
+		}
+		for _, v := range []string{"", "True", "1", "yes", "false "} {
+			if Validate(k, v) {
+				t.Errorf("%s=%q must be invalid", k, v)
+			}
+		}
+	}
+}
+
+func TestValidateRescanInterval(t *testing.T) {
+	for _, v := range []string{"off", "hourly", "daily", "weekly", "custom:60", "custom:86400"} {
+		if !Validate(KeyScanRescan, v) {
+			t.Errorf("scan.rescanInterval %q must be valid", v)
+		}
+	}
+	// The scheduler parses the seconds with Atoi, so anything it would reject
+	// (non-numeric, zero, negative, fractional, suffixed) is rejected here first.
+	for _, v := range []string{"", "OFF", "hourly ", "custom:", "custom:0", "custom:-1", "custom:1.5", "custom:60s", "custom", "daily:1"} {
+		if Validate(KeyScanRescan, v) {
+			t.Errorf("scan.rescanInterval %q must be invalid", v)
+		}
+	}
+}
+
+func TestValidateSearchMode(t *testing.T) {
+	for _, v := range []string{"exact", "lemma"} {
+		if !Validate(KeySearchMode, v) {
+			t.Errorf("search.defaultMode %q must be valid", v)
+		}
+	}
+	for _, v := range []string{"", "Exact", "LEMMA", "fuzzy"} {
+		if Validate(KeySearchMode, v) {
+			t.Errorf("search.defaultMode %q must be invalid", v)
+		}
+	}
+}
+
+func TestValidateImportLanguages(t *testing.T) {
+	valid := []string{
+		"target",
+		"all",
+		// Explicit lists: each item only has to be non-empty after NormalizeLang;
+		// three-letter codes, regions, case and whitespace are all accepted.
+		"en",
+		"en,zh",
+		"eng,zho,ja",
+		"en-US,zh-Hans",
+		" en , zh ",
+		"und",
+	}
+	for _, v := range valid {
+		if !Validate(KeyScanImportLanguages, v) {
+			t.Errorf("importLanguages %q must be valid", v)
+		}
+	}
+	invalid := []string{
+		"",
+		"   ",
+		"TARGET", // directives are case-sensitive: as a list item it collides with a directive name and is rejected (else it silently imports nothing)
+		"All",
+		"target,all", // mixed: a list containing an item named like a directive is rejected
+		"all,en",
+		"en,target",
+		"en,",     // trailing empty item
+		",en",     // leading empty item
+		"en,,zh",  // empty item in the middle
+		"en, ,zh", // whitespace item
+		"-x",      // no primary tag
+		"en,-",    // item with no primary tag
+	}
+	for _, v := range invalid {
+		if Validate(KeyScanImportLanguages, v) {
+			t.Errorf("importLanguages %q must be invalid", v)
+		}
+	}
+}
+
+// lemmaProcessor is read-only: no value validates, so a PATCH can never slip
+// one in; only the rebuild-lemma job writes it through the repository.
+func TestLemmaProcessorIsReadOnly(t *testing.T) {
+	for _, v := range []string{"", "en/spacy/3.8.21", "anything"} {
+		if Validate(KeyLemmaProcessor, v) {
+			t.Errorf("lemmaProcessor=%q must never validate", v)
 		}
 	}
 }

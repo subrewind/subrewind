@@ -32,6 +32,8 @@ type ErrorBody struct {
 // generic mapping applies — in the reverse order the generic branch would always
 // win and the specific code would never be sent.
 //
+//	ErrTooManyStreams             → 503 too_many_streams (+ Retry-After: 5)
+//	ErrUnsupportedCapabilities    → 422 unsupported_capabilities
 //	ErrLanguageServiceUnavailable → 503 language_service_unavailable
 //	tts.ErrNotConfigured          → 422 tts_not_configured
 //	*tts.UpstreamError            → 502 tts_upstream_error
@@ -51,6 +53,21 @@ type ErrorBody struct {
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	code, status := "internal_error", http.StatusInternalServerError
 	switch {
+	case errors.Is(err, application.ErrTooManyStreams):
+		code, status = "too_many_streams", http.StatusServiceUnavailable
+		// The cap is a concurrency limit, not a failure: the caller may retry
+		// once a session frees up.
+		w.Header().Set("Retry-After", "5")
+	case errors.Is(err, application.ErrUnsupportedCapabilities):
+		code, status = "unsupported_capabilities", http.StatusUnprocessableEntity
+	case errors.Is(err, application.ErrLanguageServiceUnavailable):
+		code, status = "language_service_unavailable", http.StatusServiceUnavailable
+	case errors.Is(err, tts.ErrNotConfigured):
+		code, status = "tts_not_configured", http.StatusUnprocessableEntity
+	case isTTSUpstreamTimeout(err):
+		code, status = "tts_upstream_timeout", http.StatusGatewayTimeout
+	case isTTSUpstreamError(err):
+		code, status = "tts_upstream_error", http.StatusBadGateway
 	case errors.Is(err, domain.ErrNotFound):
 		code, status = "not_found", http.StatusNotFound
 	case errors.Is(err, domain.ErrConflict):
@@ -61,14 +78,6 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		code, status = "forbidden", http.StatusForbidden
 	case errors.Is(err, domain.ErrUnauthorized):
 		code, status = "unauthorized", http.StatusUnauthorized
-	case errors.Is(err, application.ErrLanguageServiceUnavailable):
-		code, status = "language_service_unavailable", http.StatusServiceUnavailable
-	case errors.Is(err, tts.ErrNotConfigured):
-		code, status = "tts_not_configured", http.StatusUnprocessableEntity
-	case isTTSUpstreamTimeout(err):
-		code, status = "tts_upstream_timeout", http.StatusGatewayTimeout
-	case isTTSUpstreamError(err):
-		code, status = "tts_upstream_error", http.StatusBadGateway
 	case errors.Is(err, domain.ErrUnsupported):
 		code, status = "unsupported", http.StatusUnprocessableEntity
 	}

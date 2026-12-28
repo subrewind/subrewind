@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""SubRewind 英文语言服务：语法解析。
+"""SubRewind English language service: lemmatization and grammar parsing.
 
-由 Go 服务端以子进程方式启动（每个 Go 服务端进程至多一个实例），
-监听 127.0.0.1 的随机端口。就绪后向 stdout 写一行 JSON：
+Started by the Go server as a subprocess (at most one per Go server process),
+listening on a random 127.0.0.1 port. Once ready it writes one JSON line to
+stdout:
 
     {"event":"ready","port":54321,"language":"en","model":"en_core_web_sm","identity":"en/spacy-3.8.21"}
 
-Go 侧读到该行即认为服务可用；stdout 只允许这一行结构化输出
-（Python 警告走 stderr，不冲突）。
+The Go side treats the service as available once it reads that line; stdout
+must carry nothing but this one structured line (Python warnings go to stderr,
+so they do not collide).
 
-协议（极简，两个端点）：
+Protocol (minimal, three endpoints):
   GET  /health     -> 200 {"language":"en","model":"en_core_web_sm","identity":"..."}
-  POST /parse      请求 {"sentence":"..."}（1–500 字符）
-                    响应 {"tokens":[{i,text,lemma,pos,tag,dep,head,isRoot,morph},...],
-                          "dependencies":[{from,to,label},...]}
-                    —— 语法解析（词性 + 依存树），供网页端画依存图。
+  POST /lemmatize  request {"tokens":["looked",...]} (an array of token texts)
+                    response {"lemmas":[["look"],...]}: a 2-D array aligned with
+                    the request, one-to-many allowed; an empty request returns
+                    {"lemmas":[]}.
+  POST /parse      request {"sentence":"..."} (1-500 characters)
+                    response {"tokens":[{i,text,lemma,pos,tag,dep,head,isRoot,morph},...],
+                              "dependencies":[{from,to,label},...]}
+                    grammar parsing (part of speech + dependency tree) for the
+                    web client's dependency diagram.
 
-只使用 Python 标准库（http.server），不引入 FastAPI/Flask。
-spaCy 不可导入 / 模型缺失时立即退出（exit code 1），Go 侧按启动失败降级。
+Only the Python standard library (http.server) is used; no FastAPI/Flask.
+When spaCy cannot be imported or the model is missing the process exits
+immediately (exit code 1) and the Go side degrades as for a failed start.
 """
 
 import json
@@ -29,15 +37,26 @@ import threading
 HOST = "127.0.0.1"
 LANGUAGE = "en"
 MODEL = os.environ.get("SUBREWIND_LANGUAGESERVICE_MODEL", "en_core_web_sm")
+# Per-request chunking bound (so one huge request cannot fill memory at once);
+# batch size passed to nlp.pipe.
+CHUNK_LIMIT = 2048
+PIPE_BATCH = 256
 
-# 语法解析输入上限（字符数，与契约 maxLength 一致）：依存图要在一行画完，
-# 超长文本不是「一句英语」。
+# Penn Treebank part-of-speech tags for comparatives and superlatives:
+# adjectives JJR/JJS, adverbs RBR/RBS.
+COMPARATIVE_TAGS = frozenset({"JJR", "JJS", "RBR", "RBS"})
+
+# Grammar parsing input bound (characters, equals the contract maxLength): a
+# dependency diagram has to be drawn on one line, and a long text is not "one
+# English sentence".
 PARSE_MAX_CHARS = 500
 
-# spaCy（ClearNLP 风格）输出的旧式依存标签 → Universal Dependencies 写法。
-# 归一后前端只需要维护一份标签词典；UD 里已废弃的旧写法不再出现。
-# npadvmod（名词性状语，如「read it yesterday」的 yesterday）在 UD 里对应 obl:npmod——
-# spaCy 的 ClearNLP 风格把它写成 advmod 的名词变体，UD v2 则归到 obl（间接论元）下。
+# Legacy dependency labels emitted by spaCy (ClearNLP style) -> Universal
+# Dependencies spelling. After normalization the frontend only has to maintain
+# one label dictionary; spellings already retired by UD never appear.
+# npadvmod (a noun phrase used adverbially, e.g. yesterday / last week): spaCy
+# still emits it, while UD moved to obl:npmod (the only place UD v2 keeps the
+# :npmod subtype).
 DEP_NORMALIZE = {
     "auxpass": "aux:pass",
     "nsubjpass": "nsubj:pass",
@@ -50,20 +69,22 @@ try:
     import spacy
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     SPACY_IMPORT_ERROR = None
-except Exception as exc:  # spacy 缺失（或标准库异常，理论不可能）
-    # 不在 import 期 sys.exit（可被测试 import）；main() 里退出
+except Exception as exc:  # spacy missing (or a stdlib failure, which is theoretical)
+    # No sys.exit at import time (the tests import this module); main() exits.
     SPACY_IMPORT_ERROR = exc
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# spaCy pipeline 不是线程安全的：HTTP 并发请求下串行化推理。
+# The spaCy pipeline is not thread-safe: serialize inference across concurrent
+# HTTP requests.
 NLP_LOCK = threading.Lock()
 
 
 def build_nlp(model_name: str):
-    """加载 spaCy 管道：tagger + attribute_ruler + lemmatizer（原形）+ parser（依存树）。
+    """Load the spaCy pipeline: tagger + attribute_ruler + lemmatizer + parser.
 
-    token.lemma（原形）靠 lemmatizer 产出，parser 画依存树；ner / senter 既不参与原形
-    也不参与依存，排除之以省加载时间与内存。
+    token.lemma comes from the lemmatizer and the parser produces the dependency
+    tree; ner / senter take part in neither, so they are excluded to save load
+    time and memory.
     """
     nlp = spacy.load(model_name, exclude=["ner", "senter"])
     for pipe in ("lemmatizer", "parser"):
@@ -73,16 +94,17 @@ def build_nlp(model_name: str):
 
 
 def parse_sentence(doc) -> dict:
-    """把 spaCy Doc 转成 /parse 的响应体（tokens + dependencies）。
+    """Turn a spaCy Doc into the /parse response body (tokens + dependencies).
 
-    head 用 token 下标（root 的 head 指向自身），与 spaCy 的 t.head.i 一致；
-    dependencies 不含 root 边（root 由 token 的 isRoot 表达）。
+    head is a token index (the root's head is itself), matching spaCy's
+    t.head.i; dependencies has no root edge (the root is expressed by isRoot).
     """
     tokens = []
     deps = []
     for t in doc:
         dep = DEP_NORMALIZE.get(t.dep_, t.dep_)
-        # 键名用 camelCase（isRoot）：与 Go 侧结构体标签、OpenAPI 契约、前端一致
+        # Keys use camelCase (isRoot) to match the Go struct tags, the OpenAPI
+        # contract and the frontend.
         tokens.append({
             "i": t.i,
             "text": t.text,
@@ -113,6 +135,27 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    @staticmethod
+    def _lemma_for_doc(doc) -> list:
+        if len(doc) == 0:  # empty-string token
+            return [""]
+        tok = doc[0]
+        # Comparatives and superlatives are not lemmatized (a search for "well"
+        # must not match "better"). spaCy folds JJR/JJS (adjectives) and
+        # RBR/RBS (adverbs) to the base form, so the whole class is intercepted
+        # by tag. Words spaCy files under another class are returned as-is
+        # anyway, so no extra word list is needed.
+        if tok.tag_ in COMPARATIVE_TAGS:
+            return [tok.lower_]
+        lemma = tok.lemma_
+        if not lemma or lemma == "-PRON-":
+            # Fallback when the lemma is missing (rare or out-of-vocabulary words).
+            return [tok.lower_]
+        # spaCy gives pronouns capitalized lemmas (the I/PRON family); the Go
+        # side keeps lemmas lowercase (tokens are already folded before being
+        # sent, so lowercase lemmas agree with the index/query fold).
+        return [lemma.lower()]
+
     # ---- routes ----
 
     def do_GET(self):
@@ -126,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def do_POST(self):
-        if self.path != "/parse":
+        if self.path not in ("/lemmatize", "/parse"):
             self._write_json(404, {"error": "not found"})
             return
         try:
@@ -146,10 +189,35 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self._write_json(422, {"error": "invalid json"})
             return
-        self._handle_parse(req)
+        if self.path == "/parse":
+            self._handle_parse(req)
+            return
+        self._handle_lemmatize(req)
+
+    def _handle_lemmatize(self, req) -> None:
+        """POST /lemmatize: {tokens} -> {lemmas}. The body is already valid JSON."""
+        tokens = req.get("tokens") if isinstance(req, dict) else None
+        if not isinstance(tokens, list):
+            self._write_json(422, {"error": "tokens must be an array"})
+            return
+        for t in tokens:
+            if not isinstance(t, str):
+                self._write_json(422, {"error": "tokens must be strings"})
+                return
+        if not tokens:
+            self._write_json(200, {"lemmas": []})
+            return
+        out = []
+        with NLP_LOCK:
+            for i in range(0, len(tokens), CHUNK_LIMIT):
+                chunk = tokens[i:i + CHUNK_LIMIT]
+                # nlp.pipe batching: one independent document per token.
+                for doc in self.server.nlp.pipe(chunk, batch_size=PIPE_BATCH):
+                    out.append(self._lemma_for_doc(doc))
+        self._write_json(200, {"lemmas": out})
 
     def _handle_parse(self, req) -> None:
-        """POST /parse：{sentence} → {tokens, dependencies}。body 已校验为 JSON。"""
+        """POST /parse: {sentence} -> {tokens, dependencies}. The body is already valid JSON."""
         sentence = req.get("sentence") if isinstance(req, dict) else None
         if not isinstance(sentence, str):
             self._write_json(422, {"error": "sentence must be a string"})
@@ -166,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
             out = parse_sentence(doc)
         self._write_json(200, out)
 
-    def log_message(self, fmt, *args):  # 访问日志静默（stdout 必须只有 ready 行）
+    def log_message(self, fmt, *args):  # access log silenced (stdout must hold only the ready line)
         pass
 
 
@@ -181,7 +249,8 @@ def main():
     httpd.daemon_threads = True
     httpd.nlp = nlp
     port = httpd.server_address[1]
-    # ready 行是 Go 侧的同步点：模型已加载、端口已 bind 之后才写。
+    # The ready line is the Go side's synchronization point: written only after
+    # the model is loaded and the port is bound.
     sys.stdout.write(json.dumps({
         "event": "ready",
         "port": port,

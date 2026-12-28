@@ -14,13 +14,22 @@ import (
 // api/openapi.yaml are exactly equal: a path in the contract but not implemented
 // is missing, one implemented but not in the contract is extra — both are errors.
 // /api/docs is excluded from the comparison (a rendered page, not in the contract).
+// The .vtt route is compared with the suffix stripped on both sides: chi cannot
+// match a parameter segment that carries a suffix, so the subtitle route is
+// registered as {setId} and the handler strips ".vtt" (both URLs are accepted).
 func TestRoutesMatchContract(t *testing.T) {
 	contract := parseContractPaths(string(api.OpenAPI))
 	impl := map[string]bool{}
 	s := &Server{}
 	for _, r := range s.Routes() {
-		impl[r.Method+" "+r.Path] = true
+		impl[r.Method+" "+normalizeRoutePath(r.Path)] = true
 	}
+	normalized := map[string]bool{}
+	for k := range contract {
+		method, path, _ := strings.Cut(k, " ")
+		normalized[method+" "+normalizeRoutePath(path)] = true
+	}
+	contract = normalized
 	// Missing: in the contract but not implemented.
 	for k := range contract {
 		if !impl[k] {
@@ -44,6 +53,12 @@ func TestContractVersionMatchesApplication(t *testing.T) {
 	if !strings.Contains(string(api.OpenAPI), "\n"+want+"\n") {
 		t.Errorf("openapi.yaml info.version must be %q (application.ContractVersion)", application.ContractVersion)
 	}
+}
+
+// normalizeRoutePath makes the subtitle route comparable: the contract writes
+// {setId}.vtt while the router registers {setId}, and the handler accepts both.
+func normalizeRoutePath(p string) string {
+	return strings.TrimSuffix(p, ".vtt")
 }
 
 // parseContractPaths naively parses openapi.yaml's paths/method lines (paths at

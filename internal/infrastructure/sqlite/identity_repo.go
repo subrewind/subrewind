@@ -26,6 +26,24 @@ func (r *UserRepository) Count(ctx domain.Context) (int64, error) {
 	return n, err
 }
 
+// ListIDs lists every user id; the rescan scheduler uses it to discover owners.
+func (r *UserRepository) ListIDs(ctx domain.Context) ([]int64, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT id FROM users`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // Save inserts or updates a user depending on whether ID is zero, writing the
 // full row. Which columns a caller changed is decided by aggregate methods; the
 // repository does not care. Transaction-aware: uses the tx carried in ctx.

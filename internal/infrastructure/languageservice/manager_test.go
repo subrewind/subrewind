@@ -48,10 +48,20 @@ class H(BaseHTTPRequestHandler):
             return
         self.send_response(404); self.end_headers()
     def do_POST(self):
+        n = int(self.headers.get("Content-Length","0"))
+        req = json.loads(self.rfile.read(n)) if n else {}
+        if self.path == "/lemmatize":
+            # One lemma list per token, derived from the token so the test can
+            # tell the two apart and catch a mixed-up order.
+            body = json.dumps({"lemmas":[[t + "_lem"] for t in req.get("tokens", [])]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path != "/parse":
             self.send_response(404); self.end_headers(); return
-        n = int(self.headers.get("Content-Length","0"))
-        req = json.loads(self.rfile.read(n))
         s = req.get("sentence", "")
         # Normal: two tokens, "cat" as the single root with a det dependent;
         # parse-bad: two roots, which must be rejected as inconsistent.
@@ -328,5 +338,44 @@ func TestManagerParseUnavailable(t *testing.T) {
 	// an empty result.
 	if _, err := m.Parse(context.Background(), "x"); err == nil {
 		t.Fatal("parse before start must fail")
+	}
+}
+
+// Lemmatizing shares the subprocess with parsing: a started manager must
+// round-trip tokens through /lemmatize and get one lemma list per token back, in
+// request order.
+func TestManagerStartAndLemmatize(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix only")
+	}
+	m := NewManager(python3Path(t), fakeScript(t, "ok"), nil)
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer m.Stop()
+	if !m.Available() {
+		t.Fatal("must be available after start")
+	}
+	if got := m.Identity(); got != "en/spacy-fake" {
+		t.Errorf("identity = %q", got)
+	}
+	lemmas, err := m.Lemmatize(context.Background(), []string{"looked", "times"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lemmas) != 2 || len(lemmas[0]) == 0 || len(lemmas[1]) == 0 ||
+		lemmas[0][0] != "looked_lem" || lemmas[1][0] != "times_lem" {
+		t.Errorf("lemmas = %v", lemmas)
+	}
+}
+
+// Before Start there is no subprocess to talk to, so lemmatizing must fail
+// rather than silently echoing the input: deciding what a failure degrades to
+// is the caller's job (the English processor falls back to its exception list),
+// not the transport's.
+func TestManagerLemmatizeBeforeStart(t *testing.T) {
+	m := NewManager(python3Path(t), fakeScript(t, "ok"), nil)
+	if _, err := m.Lemmatize(context.Background(), []string{"x"}); err == nil {
+		t.Fatal("lemmatize before start must fail")
 	}
 }

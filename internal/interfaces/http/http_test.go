@@ -18,8 +18,11 @@ import (
 	"github.com/subrewind/subrewind/internal/application"
 	"github.com/subrewind/subrewind/internal/domain"
 	"github.com/subrewind/subrewind/internal/domain/identity"
+	"github.com/subrewind/subrewind/internal/domain/language"
 	infauth "github.com/subrewind/subrewind/internal/infrastructure/auth"
+	inflang "github.com/subrewind/subrewind/internal/infrastructure/language/en"
 	infsq "github.com/subrewind/subrewind/internal/infrastructure/sqlite"
+	infsub "github.com/subrewind/subrewind/internal/infrastructure/subtitle"
 )
 
 // newTestServer builds a fully wired test server (temporary database, real clock).
@@ -65,6 +68,14 @@ func newTestServerWithCORS(t *testing.T, corsOrigins []string) (*Server, *applic
 
 func newTestServerWithDBAndCORS(t *testing.T, clock domain.Clock, corsOrigins []string) (*Server, *application.App, *sql.DB) {
 	t.Helper()
+	// The English processor is registered for the whole test binary: system-info
+	// lists its tag and lemma search needs its Identity to compare against the
+	// stored one. Without it the search would always be degraded and the
+	// handshake would report no languages.
+	reg := language.NewRegistry()
+	reg.Register(inflang.New())
+	language.SetDefaultRegistry(reg)
+
 	db, err := infsq.Open(t.TempDir() + "/test.db")
 	if err != nil {
 		t.Fatal(err)
@@ -74,10 +85,17 @@ func newTestServerWithDBAndCORS(t *testing.T, clock domain.Clock, corsOrigins []
 		t.Fatal(err)
 	}
 	repos := &application.Repos{
-		Users:    infsq.NewUserRepository(db),
-		Settings: infsq.NewSettingsRepository(db),
-		Themes:   infsq.NewThemeRepository(db),
-		Tx:       infsq.NewTxManager(db),
+		Users:      infsq.NewUserRepository(db),
+		Dirs:       infsq.NewMediaDirectoryRepository(db),
+		Videos:     infsq.NewVideoRepository(db),
+		Candidates: infsq.NewSubtitleCandidateRepository(db),
+		Sets:       infsq.NewSubtitleSetRepository(db),
+		Cues:       infsq.NewCueRepository(db),
+		Jobs:       infsq.NewJobRepository(db),
+		Settings:   infsq.NewSettingsRepository(db),
+		Searcher:   infsq.NewSearcher(db),
+		Themes:     infsq.NewThemeRepository(db),
+		Tx:         infsq.NewTxManager(db),
 	}
 	hasher := infauth.NewArgon2Hasher()
 	issuer := infauth.NewJWTIssuer([]byte("test-secret-key-32-bytes-padding!"))
@@ -85,7 +103,7 @@ func newTestServerWithDBAndCORS(t *testing.T, clock domain.Clock, corsOrigins []
 	if tokenPolicyOverride != nil {
 		policy = *tokenPolicyOverride
 	}
-	app := application.NewApp(repos, hasher, issuer, clock, policy)
+	app := application.NewApp(repos, nil, nil, infsub.NewParser(), infsub.NewDetector(), hasher, issuer, clock, policy, 4)
 	authn := NewAuthenticator(app, "false", nil)
 	server := NewServer(app, authn, corsOrigins)
 	mux := chi.NewRouter()
@@ -139,12 +157,6 @@ func TestFullAuthFlow(t *testing.T) {
 	}
 	if langs, ok := body["languages"].([]any); !ok || len(langs) != 1 || langs[0] != "en" {
 		t.Errorf("languages = %v, want [en]", body["languages"])
-	}
-	// Lemma-related fields were removed in the trim-down.
-	for _, gone := range []string{"lemmaProcessor", "lemmaProcessorMismatch", "lemmaIndex"} {
-		if _, ok := body[gone]; ok {
-			t.Errorf("system-info must not carry %s anymore: %v", gone, body)
-		}
 	}
 
 	// Account creation.
@@ -235,6 +247,13 @@ func TestProtectedEndpointsRequireAuth(t *testing.T) {
 		{"POST", "/api/v1/grammar/parse"},
 		{"POST", "/api/v1/tts/speech"},
 		{"DELETE", "/api/v1/tokens"},
+		{"GET", "/api/v1/search"},
+		{"GET", "/api/v1/media-directories"},
+		{"GET", "/api/v1/jobs"},
+		{"GET", "/api/v1/videos"},
+		{"GET", "/api/v1/videos/1/stream"},
+		{"GET", "/api/v1/videos/1/play/abc/index.m3u8"},
+		{"GET", "/api/v1/subtitle-sets/1/cues"},
 	}
 	for _, e := range endpoints {
 		rec, _ := doJSON(t, s.router, e.method, e.path, "", nil, nil, nil)
@@ -268,37 +287,75 @@ func TestSettingsValidation(t *testing.T) {
 	}
 	token := body["accessToken"].(string)
 
-	// Default shape: only the targetLanguage and tts top-level keys.
+	// Default shape: every contract key, booleans as real booleans.
 	rec, body = doJSON(t, s.router, "GET", "/api/v1/settings", token, nil, nil, nil)
 	if rec.Code != 200 {
 		t.Fatalf("get settings: %d %v", rec.Code, body)
 	}
-	for _, gone := range []string{"scan", "search", "lemmaProcessor"} {
-		if _, ok := body[gone]; ok {
-			t.Errorf("settings must not carry %s anymore: %v", gone, body)
-		}
-	}
 	if body["targetLanguage"] != "en" {
 		t.Errorf("targetLanguage default = %v, want en", body["targetLanguage"])
 	}
+	scan, _ := body["scan"].(map[string]any)
+	for _, key := range []string{"autoNext", "quickFingerprint", "indexEmbedded"} {
+		v, isBool := scan[key].(bool)
+		if !isBool {
+			t.Errorf("scan.%s must be JSON boolean, got %T (%v)", key, scan[key], scan[key])
+			continue
+		}
+		// Defaults: only autoNext is on.
+		if want := key == "autoNext"; v != want {
+			t.Errorf("scan.%s default = %v, want %v", key, v, want)
+		}
+	}
+	if scan["rescanInterval"] != "off" || scan["importLanguages"] != "target" {
+		t.Errorf("scan string defaults = %v", scan)
+	}
+	if search, _ := body["search"].(map[string]any); search["defaultMode"] != "lemma" {
+		t.Errorf("search.defaultMode default = %v, want lemma", search)
+	}
+	if _, ok := body["lemmaProcessor"]; !ok {
+		t.Errorf("lemmaProcessor (read-only) must still be present in the shape: %v", body)
+	}
 
-	// A valid PATCH (an integer JSON number is accepted and read back as an integer).
+	// A valid PATCH: a nested object is flattened key by key and an integer JSON
+	// number round-trips as an integer.
 	rec, body = doJSON(t, s.router, "PATCH", "/api/v1/settings", token, map[string]any{
-		"tts": map[string]any{"cacheMaxMB": 512},
+		"targetLanguage": "en",
+		"search":         map[string]string{"defaultMode": "exact"},
+		"tts":            map[string]any{"cacheMaxMB": 512},
 	}, nil, nil)
 	if rec.Code != 200 {
 		t.Fatalf("patch settings: %d %v", rec.Code, body)
+	}
+	if search, _ := body["search"].(map[string]any); search["defaultMode"] != "exact" {
+		t.Errorf("settings not applied: %v", body)
 	}
 	tts, _ := body["tts"].(map[string]any)
 	if tts["cacheMaxMB"] != float64(512) {
 		t.Errorf("cacheMaxMB must round-trip as integer, got %v (%T)", tts["cacheMaxMB"], tts["cacheMaxMB"])
 	}
+	// A partial nested PATCH leaves the sibling keys untouched and booleans
+	// stay booleans after being flipped.
+	rec, body = doJSON(t, s.router, "PATCH", "/api/v1/settings", token, map[string]any{
+		"scan": map[string]any{"quickFingerprint": true, "indexEmbedded": true},
+	}, nil, nil)
+	if rec.Code != 200 {
+		t.Fatalf("patch bools: %d %v", rec.Code, body)
+	}
+	scan, _ = body["scan"].(map[string]any)
+	for _, key := range []string{"quickFingerprint", "indexEmbedded"} {
+		if v, ok := scan[key].(bool); !ok || !v {
+			t.Errorf("scan.%s must be true (bool), got %v (%T)", key, scan[key], scan[key])
+		}
+	}
+	if v, ok := scan["autoNext"].(bool); !ok || !v {
+		t.Errorf("autoNext untouched by a partial scan patch, got %v", scan["autoNext"])
+	}
 
-	// Unregistered keys → 422 (including the removed scan / search / lemmaProcessor keys).
+	// Unregistered keys → 422; lemmaProcessor is read-only → 422.
 	for _, bad := range []map[string]any{
 		{"hackkey": "x"},
-		{"scan": map[string]any{"autoNext": true}},
-		{"search": map[string]any{"defaultMode": "exact"}},
+		{"scan": map[string]any{"hackkey": true}},
 		{"lemmaProcessor": "en/x"},
 	} {
 		rec, _ = doJSON(t, s.router, "PATCH", "/api/v1/settings", token, bad, nil, nil)
@@ -312,12 +369,68 @@ func TestSettingsValidation(t *testing.T) {
 	if rec.Code != 422 {
 		t.Fatalf("invalid value must 422, got %d", rec.Code)
 	}
+	// rescanInterval: legal values pass (the scheduler parses them), illegal ones 422.
+	for _, v := range []string{"off", "hourly", "daily", "weekly", "custom:3600"} {
+		rec, _ = doJSON(t, s.router, "PATCH", "/api/v1/settings", token,
+			map[string]any{"scan": map[string]any{"rescanInterval": v}}, nil, nil)
+		if rec.Code != 200 {
+			t.Errorf("rescanInterval %q must be accepted, got %d", v, rec.Code)
+		}
+	}
+	for _, v := range []string{"never", "custom:", "custom:0", "custom:-5", "custom:abc", "Custom:60"} {
+		rec, _ = doJSON(t, s.router, "PATCH", "/api/v1/settings", token,
+			map[string]any{"scan": map[string]any{"rescanInterval": v}}, nil, nil)
+		if rec.Code != 422 {
+			t.Errorf("rescanInterval %q must 422, got %d", v, rec.Code)
+		}
+	}
+	rec, _ = doJSON(t, s.router, "PATCH", "/api/v1/settings", token,
+		map[string]any{"search": map[string]any{"defaultMode": "regex"}}, nil, nil)
+	if rec.Code != 422 {
+		t.Errorf("defaultMode=regex must 422, got %d", rec.Code)
+	}
 	// Bodies that are not an object, an array or a string value → 422 (not 500).
 	for _, raw := range []json.RawMessage{json.RawMessage(`{not json`), json.RawMessage(`[]`), json.RawMessage(`"str"`)} {
 		rec, _ = doJSON(t, s.router, "PATCH", "/api/v1/settings", token, raw, nil, nil)
 		if rec.Code != 422 {
 			t.Errorf("malformed body %s must 422, got %d", raw, rec.Code)
 		}
+	}
+}
+
+// GET /search: an empty q or a bare wildcard is 422.
+func TestSearchEndpointValidation(t *testing.T) {
+	s, _ := newTestServer(t)
+	doJSON(t, s.router, "POST", "/api/v1/users", "", map[string]string{"username": "a", "password": "password123"}, nil, nil)
+	_, body := doJSON(t, s.router, "POST", "/api/v1/tokens", "", map[string]string{"username": "a", "password": "password123"}, nil, nil)
+	token := body["accessToken"].(string)
+
+	rec, _ := doJSON(t, s.router, "GET", "/api/v1/search", token, nil, nil, nil)
+	if rec.Code != 422 {
+		t.Errorf("empty q must 422, got %d", rec.Code)
+	}
+	rec, _ = doJSON(t, s.router, "GET", "/api/v1/search?q=...", token, nil, nil, nil)
+	if rec.Code != 422 {
+		t.Errorf("pure wildcard must 422, got %d", rec.Code)
+	}
+}
+
+// GET /system-info carries the lemma index progress; an empty database reports
+// 0/0 as known.
+func TestSystemInfoLemmaIndex(t *testing.T) {
+	s, _ := newTestServer(t)
+	rec, body := doJSON(t, s.router, "GET", "/api/v1/system-info", "", nil, nil, nil)
+	if rec.Code != 200 {
+		t.Fatalf("system-info: %d", rec.Code)
+	}
+	li, ok := body["lemmaIndex"].(map[string]any)
+	if !ok {
+		t.Fatalf("lemmaIndex missing: %v", body)
+	}
+	total, _ := li["total"].(float64)
+	done, _ := li["done"].(float64)
+	if int(total) != 0 || int(done) != 0 {
+		t.Errorf("empty db lemmaIndex = %v, want 0/0", li)
 	}
 }
 

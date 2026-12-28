@@ -5,8 +5,10 @@ go 1.26.5
 require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
+	github.com/rivo/uniseg v0.4.7
 	golang.org/x/crypto v0.61.0
 	golang.org/x/term v0.49.0
+	golang.org/x/text v0.45.0
 	modernc.org/sqlite v1.64.0
 )
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Package settings defines cross-device settings (UserSetting) and the key
+// Package settings defines the cross-client settings (UserSetting) and the key
 // whitelist.
 package settings
 
@@ -10,41 +10,54 @@ import (
 	"strings"
 
 	"github.com/subrewind/subrewind/internal/domain"
+	"github.com/subrewind/subrewind/internal/domain/library"
 )
 
-// SettingsRepository is the persistence port for cross-device settings.
+// SettingsRepository is the repository port for cross-client settings.
 type SettingsRepository interface {
-	// LoadMap returns every setting for the owner (with Defaults as the
-	// fallback) as a flat key→value map.
+	// LoadMap loads every setting (falling back to defaults) as a flat
+	// key → value map.
 	LoadMap(ctx domain.Context, owner domain.OwnerID) (map[string]string, error)
 	// Put writes one key; now is the write time (RFC3339).
 	Put(ctx domain.Context, owner domain.OwnerID, key Key, value string, now string) error
 }
 
-// Key is a cross-device settings key.
+// Key is a cross-client settings key.
 type Key string
 
-// The key whitelist.
+// The whitelist (including the read-only key lemmaProcessor).
 const (
 	KeyTargetLanguage Key = "targetLanguage"
+	KeyScanAutoNext   Key = "scan.autoNext"
+	KeyScanQuickFP    Key = "scan.quickFingerprint"
+	KeyScanEmbedded   Key = "scan.indexEmbedded"
+	KeyScanRescan     Key = "scan.rescanInterval"
+	// KeyScanImportLanguages decides which languages' candidates are imported
+	// automatically on scan: target / all / a comma-separated list of language tags.
+	KeyScanImportLanguages Key = "scan.importLanguages"
+	KeySearchMode          Key = "search.defaultMode"
 	// KeyTTSURL is the base URL of the user's own Kokoro TTS service (without
-	// /v1/audio/speech); empty means not configured. The server ships no TTS:
-	// Kokoro's torch dependency would bloat the image by 1 GB or more, so users
-	// deploy it themselves as needed. The voice is not stored as a setting: a
-	// speak request without a voice forwards without one, letting the upstream
-	// service's default decide.
+	// /v1/audio/speech); empty = not configured. The server ships no TTS of its
+	// own: Kokoro's torch dependency would grow the image by over 1 GB, so users
+	// deploy it as needed. The voice is not a setting: when a speech request
+	// carries no voice, the forwarded request carries none either and the
+	// upstream service's default voice decides.
 	KeyTTSURL Key = "tts.url"
-	// KeyTTSCacheMaxMB is the audio cache capacity cap in MB; 0 disables the
-	// cache. Beyond the cap the least recently used files are evicted.
+	// KeyTTSCacheMaxMB is the audio cache cap (MB); 0 = no cache. Past the cap
+	// the least recently used files are evicted.
 	KeyTTSCacheMaxMB Key = "tts.cacheMaxMB"
+	// KeyLemmaProcessor identifies the language processor build that produced
+	// the lemma index. It is read-only: only the rebuild-lemma job writes it,
+	// and the handshake compares it against the running processor's Identity to
+	// decide whether the index is stale.
+	KeyLemmaProcessor Key = "lemmaProcessor"
 )
 
-// MaxTTSCacheMB is the upper bound for tts.cacheMaxMB (10 GB): the cache exists
-// to speed things up, and past this size the answer is a bigger disk, not a
-// bigger cache.
+// MaxTTSCacheMB is the cap on tts.cacheMaxMB (10 GB): the cache exists to speed
+// things up, and past this size the user should add disk rather than cache.
 const MaxTTSCacheMB = 10240
 
-// UserSetting is one cross-device setting.
+// UserSetting is one cross-client setting.
 type UserSetting struct {
 	OwnerID   domain.OwnerID
 	Key       Key
@@ -52,27 +65,45 @@ type UserSetting struct {
 	UpdatedAt string
 }
 
-// Defaults holds each key's default value.
+// Defaults holds every key's default value.
 var Defaults = map[Key]string{
-	KeyTargetLanguage: "en",
-	KeyTTSURL:         "",
-	KeyTTSCacheMaxMB:  "1024",
+	KeyTargetLanguage:      "en",
+	KeyScanAutoNext:        "true",
+	KeyScanQuickFP:         "false",
+	KeyScanEmbedded:        "false",
+	KeyScanRescan:          "off",
+	KeyScanImportLanguages: "target",
+	KeySearchMode:          "lemma",
+	KeyTTSURL:              "",
+	KeyTTSCacheMaxMB:       "1024",
 }
 
-// Writable reports whether k may be written through PATCH.
+// Writable reports whether a key may be written through PATCH. lemmaProcessor
+// is not: it is written by the rebuild-lemma job, and a hand-edited value would
+// make the handshake compare against a processor that never built the index.
 func Writable(k Key) bool {
 	switch k {
-	case KeyTargetLanguage, KeyTTSURL, KeyTTSCacheMaxMB:
+	case KeyTargetLanguage, KeyScanAutoNext, KeyScanQuickFP, KeyScanEmbedded, KeyScanRescan,
+		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB:
 		return true
 	}
 	return false
 }
 
-// Validate reports whether v is a legal value for k.
+// Validate reports whether v is a legal value for k. A key outside the
+// whitelist never validates.
 func Validate(k Key, v string) bool {
 	switch k {
 	case KeyTargetLanguage:
 		return v == "en"
+	case KeyScanAutoNext, KeyScanQuickFP, KeyScanEmbedded:
+		return v == "true" || v == "false"
+	case KeyScanRescan:
+		return validRescanInterval(v)
+	case KeyScanImportLanguages:
+		return validImportLanguages(v)
+	case KeySearchMode:
+		return v == "exact" || v == "lemma"
 	case KeyTTSURL:
 		return validTTSURL(v)
 	case KeyTTSCacheMaxMB:
@@ -81,14 +112,30 @@ func Validate(k Key, v string) bool {
 	return false
 }
 
+// validRescanInterval validates scan.rescanInterval: one of the named
+// intervals, or custom:<seconds> where the seconds are a positive integer (the
+// scheduler parses exactly that value into its trigger interval).
+func validRescanInterval(v string) bool {
+	switch v {
+	case "off", "hourly", "daily", "weekly":
+		return true
+	}
+	rest, ok := strings.CutPrefix(v, "custom:")
+	if !ok {
+		return false
+	}
+	secs, err := strconv.Atoi(rest)
+	return err == nil && secs > 0
+}
+
 // validTTSURL validates tts.url: empty (not configured), or an http(s) URL with
 // a non-empty host.
 //
-// The server uses this value to build an upstream request URL, so only
-// http/https pass. file://, gopher:// and friends would not be fetched by
-// http.Client anyway, but keeping them would make "is this a legal URL"
-// ambiguous elsewhere. Trailing slashes are stripped at normalization time
-// (NormalizeTTSURL); validation only decides legality.
+// The server uses this value to build the upstream address it sends requests
+// to, so only http / https are allowed: schemes like file:// or gopher:// are
+// never requested through http.Client, but allowing them would blur what a
+// "legal URL" means elsewhere. The trailing slash is removed at normalization
+// time (NormalizeTTSURL); validation only decides legality.
 func validTTSURL(v string) bool {
 	if v == "" {
 		return true
@@ -100,18 +147,17 @@ func validTTSURL(v string) bool {
 	return u.Scheme == "http" || u.Scheme == "https"
 }
 
-// NormalizeTTSURL strips a trailing slash so upstream paths are always built as
-// <url>/v1/audio/speech.
+// NormalizeTTSURL strips the trailing slash so the upstream path is always
+// spelled <url>/v1/audio/speech.
 func NormalizeTTSURL(v string) string {
 	return strings.TrimRight(strings.TrimSpace(v), "/")
 }
 
 // ValidTTSVoice validates a voice name: 1–64 characters, only letters, digits,
-// underscore, and hyphen. The name goes verbatim into the JSON body sent
-// upstream and into the cache key (the sha256 input), so it must not contain
-// whitespace or control characters. It applies only to the voice field of a
-// speak request (the default voice is not a setting; the upstream service
-// decides it).
+// underscore and hyphen. The voice goes verbatim into the JSON body sent
+// upstream and into the cache key (the sha256 input), so whitespace and control
+// characters are out. It is only used for the voice field of a speech request
+// body (the default voice is no longer a setting; the upstream decides).
 func ValidTTSVoice(v string) bool {
 	if len(v) < 1 || len(v) > 64 {
 		return false
@@ -125,9 +171,36 @@ func ValidTTSVoice(v string) bool {
 	return true
 }
 
-// validTTSCacheMaxMB validates the cache cap: an integer 0–10240 (0 disables
-// the cache).
+// validTTSCacheMaxMB validates the cache cap: an integer 0–10240 (0 = no cache).
 func validTTSCacheMaxMB(v string) bool {
 	n, err := strconv.Atoi(v)
 	return err == nil && n >= 0 && n <= MaxTTSCacheMB
+}
+
+// validImportLanguages validates scan.importLanguages: target / all / a
+// comma-separated list of language tags.
+//
+// The directives are matched exactly (case-sensitive, like every other enum
+// key): "TARGET" is not a directive and falls through to the list branch — as
+// a "language tag" it is non-empty and passes, but at runtime nobody matches a
+// candidate against the language "target", so the result is a silent
+// import-nothing. A list item that normalizes to a directive's name is
+// therefore rejected too, keeping that ambiguity out of the database.
+// Every item must be non-empty after NormalizeLang (blank items and ones with
+// no primary tag like "-x" are rejected); otherwise an empty lang would match
+// the "language unrecognized" candidates and pull them into the import scope.
+func validImportLanguages(v string) bool {
+	if v == "target" || v == "all" {
+		return true
+	}
+	if strings.TrimSpace(v) == "" {
+		return false
+	}
+	for _, item := range strings.Split(v, ",") {
+		lang := library.NormalizeLang(item)
+		if lang == "" || lang == "target" || lang == "all" {
+			return false
+		}
+	}
+	return true
 }

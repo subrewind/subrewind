@@ -160,4 +160,7 @@ type UserRepository interface {
 	// refused instead of silently clobbering their change. The repository stamps
 	// created_at / updated_at itself; callers do not pass them.
 	Save(ctx domain.Context, u *User) error
+	// ListIDs lists every user id; the rescan scheduler uses it to discover the
+	// owners it has to schedule a rescan for.
+	ListIDs(ctx domain.Context) ([]int64, error)
 }

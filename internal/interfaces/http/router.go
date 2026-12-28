@@ -45,12 +45,14 @@ func (s *Server) SetLogger(l *slog.Logger) {
 
 // Register registers every route (all contract paths plus /api/docs).
 //
-// The route entries of each domain live in the mountXxx functions of the
-// corresponding handler files (mountIdentity / mountSettings / mountThemes /
-// mountGrammar / mountTTS); new routes are added there, not here. Handlers that
-// can fail are handlerFuncs mounted through s.wrap, which answers a returned
-// error via writeError; only handlers that never fail (openapi.yaml, docs) are
-// plain http.HandlerFuncs.
+// Register only orchestrates auth grouping and mounting. The route entries of
+// each domain live in the mountXxx functions of the corresponding handler files
+// (mountIdentity / mountLibrary / mountJobs / mountVideos / mountSubtitles /
+// mountCues / mountSearch / mountSettings / mountThemes / mountGrammar /
+// mountTTS); new routes are added there, not here. Handlers that can fail are
+// handlerFuncs mounted through s.wrap, which answers a returned error via
+// writeError; only handlers that never fail (openapi.yaml, docs) are plain
+// http.HandlerFuncs.
 //
 // The three auth surfaces are separate chi subrouters:
 //   - root: fully anonymous (openapi.yaml, docs);
@@ -109,6 +111,12 @@ func (s *Server) Register(r chi.Router) {
 		// directly off api; see mountIdentity.
 		authed := api.Group(func(authed chi.Router) {
 			authed.Use(s.auth.Required())
+			s.mountLibrary(authed)
+			s.mountJobs(authed)
+			s.mountVideos(authed)
+			s.mountSubtitles(authed)
+			s.mountCues(authed)
+			s.mountSearch(authed)
 			s.mountSettings(authed)
 			s.mountThemes(authed)
 			s.mountGrammar(authed)

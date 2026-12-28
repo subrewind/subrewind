@@ -15,9 +15,17 @@ var configEnvNames = []string{
 	"SUBREWIND_COOKIE_SECURE",
 	"SUBREWIND_CORS_ORIGINS",
 	"SUBREWIND_DATA_DIR",
+	"SUBREWIND_FFMPEG",
+	"SUBREWIND_FFPROBE",
+	"SUBREWIND_HWACCEL",
+	"SUBREWIND_HWACCEL_DEVICE",
 	"SUBREWIND_LANGUAGESERVICE_PYTHON",
 	"SUBREWIND_LOG_FILE",
 	"SUBREWIND_LOG_LEVEL",
+	"SUBREWIND_SCAN_CONCURRENCY",
+	"SUBREWIND_STREAM_IDLE_TIMEOUT",
+	"SUBREWIND_STREAM_MAX_SESSIONS",
+	"SUBREWIND_STREAM_READAHEAD",
 	"SUBREWIND_TOKEN_RENEW_AFTER",
 	"SUBREWIND_TOKEN_TTL",
 	"SUBREWIND_TRUSTED_PROXIES",
@@ -53,20 +61,145 @@ func TestAddrAndDataDirDefaults(t *testing.T) {
 	}
 }
 
-// Media / streaming / plugin environment variables removed during the scope
-// cut: setting them must have no effect, otherwise a corresponding field still
-// lingers in Config.
+// The plugin download variable stays out of scope: the browser extension is not
+// part of this workspace, so setting it must have no effect — otherwise a
+// corresponding field still lingers in Config.
 func TestRemovedVariablesAreIgnored(t *testing.T) {
 	cleanConfigEnv(t)
-	for _, k := range []string{
-		"SUBREWIND_FFMPEG", "SUBREWIND_FFPROBE", "SUBREWIND_SCAN_CONCURRENCY",
-		"SUBREWIND_STREAM_IDLE_TIMEOUT", "SUBREWIND_STREAM_MAX_SESSIONS", "SUBREWIND_STREAM_READAHEAD",
-		"SUBREWIND_HWACCEL", "SUBREWIND_HWACCEL_DEVICE", "SUBREWIND_EXTENSION_PATH",
-	} {
-		t.Setenv(k, "garbage")
-	}
+	t.Setenv("SUBREWIND_EXTENSION_PATH", "garbage")
 	if _, err := Load(); err != nil {
 		t.Fatalf("removed variables must not affect Load: %v", err)
+	}
+}
+
+// The media and streaming defaults. The original playback tier needs neither
+// ffmpeg nor ffprobe, so these only matter for scanning, embedded subtitle
+// extraction and the windowed tiers.
+func TestMediaDefaults(t *testing.T) {
+	cleanConfigEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.FFmpeg != "ffmpeg" || c.FFprobe != "ffprobe" {
+		t.Errorf("FFmpeg/FFprobe defaults = %q/%q, want ffmpeg/ffprobe", c.FFmpeg, c.FFprobe)
+	}
+	if c.ScanConcurrency != 4 {
+		t.Errorf("ScanConcurrency default = %d, want 4", c.ScanConcurrency)
+	}
+	if c.StreamIdleTimeout != 30*time.Second {
+		t.Errorf("StreamIdleTimeout default = %v, want 30s", c.StreamIdleTimeout)
+	}
+	if c.StreamMaxSessions != 2 {
+		t.Errorf("StreamMaxSessions default = %d, want 2", c.StreamMaxSessions)
+	}
+	if c.StreamReadAheadSec != 30 {
+		t.Errorf("StreamReadAheadSec default = %d, want 30", c.StreamReadAheadSec)
+	}
+	if c.HardwareAcceleration != "none" {
+		t.Errorf("HardwareAcceleration default = %q, want none", c.HardwareAcceleration)
+	}
+	if c.HWAccelDevice != "/dev/dri/renderD128" {
+		t.Errorf("HWAccelDevice default = %q, want /dev/dri/renderD128", c.HWAccelDevice)
+	}
+}
+
+func TestMediaOverrides(t *testing.T) {
+	cleanConfigEnv(t)
+	t.Setenv("SUBREWIND_FFMPEG", "/opt/bin/ffmpeg")
+	t.Setenv("SUBREWIND_FFPROBE", "/opt/bin/ffprobe")
+	t.Setenv("SUBREWIND_SCAN_CONCURRENCY", "8")
+	t.Setenv("SUBREWIND_STREAM_IDLE_TIMEOUT", "90s")
+	t.Setenv("SUBREWIND_STREAM_MAX_SESSIONS", "4")
+	t.Setenv("SUBREWIND_STREAM_READAHEAD", "120")
+	t.Setenv("SUBREWIND_HWACCEL", "videotoolbox")
+	t.Setenv("SUBREWIND_HWACCEL_DEVICE", "/dev/dri/renderD129")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.FFmpeg != "/opt/bin/ffmpeg" || c.FFprobe != "/opt/bin/ffprobe" {
+		t.Errorf("FFmpeg/FFprobe = %q/%q", c.FFmpeg, c.FFprobe)
+	}
+	if c.ScanConcurrency != 8 || c.StreamMaxSessions != 4 || c.StreamReadAheadSec != 120 {
+		t.Errorf("scan=%d sessions=%d readAhead=%d", c.ScanConcurrency, c.StreamMaxSessions, c.StreamReadAheadSec)
+	}
+	if c.StreamIdleTimeout != 90*time.Second {
+		t.Errorf("StreamIdleTimeout = %v, want 90s", c.StreamIdleTimeout)
+	}
+	if c.HardwareAcceleration != "videotoolbox" || c.HWAccelDevice != "/dev/dri/renderD129" {
+		t.Errorf("hwaccel = %q device = %q", c.HardwareAcceleration, c.HWAccelDevice)
+	}
+}
+
+// The idle timeout is most naturally written as a bare number of seconds, which
+// time.ParseDuration rejects; "45", "45s" and "1m" must all work.
+func TestStreamIdleTimeoutAcceptsBareSeconds(t *testing.T) {
+	cases := []struct {
+		in   string
+		want time.Duration
+	}{
+		{"45", 45 * time.Second},
+		{"45s", 45 * time.Second},
+		{"1m", time.Minute},
+		{"1.5", 1500 * time.Millisecond},
+	}
+	for _, tc := range cases {
+		cleanConfigEnv(t)
+		t.Setenv("SUBREWIND_STREAM_IDLE_TIMEOUT", tc.in)
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("IDLE_TIMEOUT=%s: %v", tc.in, err)
+		}
+		if c.StreamIdleTimeout != tc.want {
+			t.Errorf("IDLE_TIMEOUT=%s → %v, want %v", tc.in, c.StreamIdleTimeout, tc.want)
+		}
+	}
+}
+
+// Hardware acceleration is matched case-insensitively and tolerates surrounding
+// whitespace, but an unknown value is a configuration error: falling back to
+// software encoding would let the user believe acceleration is in effect.
+func TestHardwareAccelerationIsNormalized(t *testing.T) {
+	for _, v := range []string{"none", "qsv", "vaapi", "nvenc", "videotoolbox", " NVENC ", "VideoToolbox"} {
+		cleanConfigEnv(t)
+		t.Setenv("SUBREWIND_HWACCEL", v)
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("HWACCEL=%q: %v", v, err)
+		}
+		if want := strings.ToLower(strings.TrimSpace(v)); c.HardwareAcceleration != want {
+			t.Errorf("HWACCEL=%q → %q, want %q", v, c.HardwareAcceleration, want)
+		}
+	}
+}
+
+// Out-of-range and unparsable values fail Load and name the offending variable,
+// so a typo in a deployment does not silently degrade to a default.
+func TestMediaVariablesRejectInvalid(t *testing.T) {
+	for _, tc := range []struct{ k, v string }{
+		{"SUBREWIND_SCAN_CONCURRENCY", "0"},
+		{"SUBREWIND_SCAN_CONCURRENCY", "65"},
+		{"SUBREWIND_SCAN_CONCURRENCY", "abc"},
+		{"SUBREWIND_STREAM_MAX_SESSIONS", "0"},
+		{"SUBREWIND_STREAM_MAX_SESSIONS", "65"},
+		{"SUBREWIND_STREAM_MAX_SESSIONS", "many"},
+		{"SUBREWIND_STREAM_READAHEAD", "0"},
+		{"SUBREWIND_STREAM_READAHEAD", "-5"},
+		{"SUBREWIND_STREAM_IDLE_TIMEOUT", "500ms"}, // below the 1s floor
+		{"SUBREWIND_STREAM_IDLE_TIMEOUT", "abc"},
+		{"SUBREWIND_HWACCEL", "cuda"},
+	} {
+		cleanConfigEnv(t)
+		t.Setenv(tc.k, tc.v)
+		_, err := Load()
+		if err == nil {
+			t.Errorf("%s=%s: must be rejected", tc.k, tc.v)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.k) {
+			t.Errorf("%s=%s: error should name the variable, got: %v", tc.k, tc.v, err)
+		}
 	}
 }
 

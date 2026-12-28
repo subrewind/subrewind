@@ -1,28 +1,48 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Package application organizes use cases (commands/queries) and transaction
-// boundaries.
+// Package application organizes use cases (commands/queries), transaction
+// boundaries and job orchestration.
 package application
 
 import (
 	"log/slog"
+	"time"
 
 	"github.com/subrewind/subrewind/internal/domain"
 	"github.com/subrewind/subrewind/internal/domain/identity"
+	"github.com/subrewind/subrewind/internal/domain/indexing"
+	"github.com/subrewind/subrewind/internal/domain/library"
+	"github.com/subrewind/subrewind/internal/domain/search"
 	"github.com/subrewind/subrewind/internal/domain/settings"
 	"github.com/subrewind/subrewind/internal/domain/theme"
 	domaintts "github.com/subrewind/subrewind/internal/domain/tts"
 )
 
-// App is the application-layer facade aggregating the use-case services and
-// repository ports; cmd/subrewind does the wiring. The interfaces layer reaches
-// business logic only through the use-case fields below, never the repositories
-// directly.
+// App is the application-layer facade aggregating the use-case services and the
+// infrastructure ports the job runner needs; cmd/subrewind does the wiring. The
+// interfaces layer reaches business logic only through the use-case fields
+// below, never the repositories directly.
 type App struct {
-	Users    *IdentityService
-	Settings *SettingsService
-	Themes   *ThemeService
-	System   *SystemService
+	Users     *IdentityService
+	Dirs      *DirectoryService
+	Jobs      *JobService
+	Videos    *VideoService
+	Subtitles *SubtitleService
+	Cues      *CueService
+	Search    *SearchService
+	Settings  *SettingsService
+	Themes    *ThemeService
+	System    *SystemService
+	Runner    *JobRunner
+	Worker    *Worker
+	Scheduler *RescanScheduler
+	Stream    *StreamService
+	VTT       *VTTService
+	// Playback is the play-ticket use case, built in NewApp because the original
+	// tier needs no ffmpeg. StreamSessions manages HLS window sessions and is
+	// injected by SetPlayback; left nil, the session file endpoints answer 500.
+	Playback       *PlaybackService
+	StreamSessions *StreamSessions
 	// Grammar is the grammar parsing use case (POS tags + dependency tree). The
 	// language service is a process-level resource and is not built in NewApp:
 	// wiring injects it via SetGrammar. Left nil, the parse endpoint answers 503.
@@ -34,47 +54,22 @@ type App struct {
 	TTS *TTSService
 
 	// Repos aggregates repositories. The interfaces layer never touches it (it
-	// goes through the use-case fields above); tests use it to seed data and
-	// assert.
-	Repos  *Repos
-	logger *slog.Logger
-}
+	// goes through the use-case fields above); the runner stages use it
+	// directly, and tests use it to seed data and assert.
+	// Prober/Extractor/Parser/Detector are the infrastructure ports of the
+	// runner stages; the application layer never imports infrastructure, so
+	// wiring supplies the production implementations.
+	Repos     *Repos
+	Prober    library.Prober
+	Extractor indexing.SubtitleExtractor
+	Parser    indexing.SubtitleParser
+	Detector  indexing.EncodingDetector
 
-// Repos aggregates repositories. Fields are domain repository interfaces;
-// implementations are injected at wiring (cmd/subrewind), so the application
-// layer never imports infrastructure.
-//
-// Tx is the transaction port (domain.TxManager), injected the same way. Use
-// cases with multi-step writes (PATCH settings) draw their transaction boundary
-// with it, so it must be non-nil. A nil Tx panics on first use on purpose:
-// incomplete wiring should surface immediately rather than silently falling
-// back to no transaction, which would strip multi-repository writes of
-// atomicity.
-type Repos struct {
-	Users    identity.UserRepository
-	Settings settings.SettingsRepository
-	// Themes is the theme repository; nil means this wiring ships no theme
-	// capability (ThemeService methods return ErrUnsupported).
-	Themes theme.Repository
-	Tx     domain.TxManager
-}
-
-// NewApp wires the application layer. clock stamps the use cases that need
-// timestamps (settings writes, token issue times); tokens carries the token TTL
-// and renewal interval from configuration.
-func NewApp(repos *Repos, hasher identity.PasswordHasher, issuer identity.TokenIssuer,
-	clock domain.Clock, tokens identity.TokenPolicy) *App {
-	app := &App{Repos: repos}
-	app.Users = NewIdentityService(repos.Users, hasher, issuer, clock, tokens)
-	app.Settings = NewSettingsService(repos.Settings, clock, repos.Tx)
-	app.Themes = NewThemeService(repos.Themes)
-	// Preset themes are seeded for new users after bootstrap. With Repos.Themes
-	// nil, Seed returns ErrUnsupported while the hook still attaches (it only
-	// logs a warning), so wiring needs no extra branch for this optional
-	// capability.
-	app.Users.SetAfterBootstrap(app.Themes.Seed)
-	app.System = NewSystemService(repos.Users)
-	return app
+	// ScanConcurrency is the ffprobe concurrency, i.e. the worker pool size of
+	// the scan stage's probe phase.
+	ScanConcurrency int
+	clock           domain.Clock
+	logger          *slog.Logger
 }
 
 // SetLogger injects the logger (at wiring time, before Start). An already built
@@ -89,8 +84,9 @@ func (a *App) SetLogger(l *slog.Logger) {
 }
 
 // SetGrammar injects the grammar parsing use case (the language service itself
-// is started by wiring). Call during wiring; without it app.Grammar stays nil
-// and the parse endpoint returns 503.
+// is started by wiring, and the lemma processor shares the same subprocess).
+// Call during wiring; without it app.Grammar stays nil and the parse endpoint
+// returns 503.
 func (a *App) SetGrammar(parser GrammarParser) {
 	a.Grammar = NewGrammarService(parser)
 }
@@ -100,4 +96,98 @@ func (a *App) SetGrammar(parser GrammarParser) {
 // app.TTS stays nil and the speak endpoint returns 422 tts_not_configured.
 func (a *App) SetTTS(cache domaintts.Cache) {
 	a.TTS = NewTTSService(a.Settings, cache, a.logger)
+}
+
+// SetPlayback wires the HLS window sessions: session root directory, the ffmpeg
+// session port, and the session parameters. It also injects them into the play
+// ticket use case. Call during wiring; without it only the original tier can be
+// issued and the tiers that need a session return an internal error.
+func (a *App) SetPlayback(root string, streamer library.Streamer, idleTimeout time.Duration, maxSessions, readAheadSec int) error {
+	sessions, err := NewStreamSessions(root, streamer, idleTimeout, maxSessions, readAheadSec)
+	if err != nil {
+		return err
+	}
+	sessions.SetLogger(a.logger)
+	a.StreamSessions = sessions
+	a.Playback.sessions = sessions
+	return nil
+}
+
+// Repos aggregates repositories. Fields are domain repository interfaces;
+// implementations are injected at wiring (cmd/subrewind), so the application
+// layer never imports infrastructure.
+//
+// Tx is the transaction port (domain.TxManager), injected the same way. Use
+// cases with multi-step writes (making a set the sole default, PATCH settings)
+// draw their transaction boundary with it, so it must be non-nil. A nil Tx
+// panics on first use on purpose: incomplete wiring should surface immediately
+// rather than silently falling back to no transaction, which would strip
+// multi-repository writes of atomicity.
+type Repos struct {
+	Users      identity.UserRepository
+	Dirs       library.MediaDirectoryRepository
+	Videos     library.VideoRepository
+	Candidates library.SubtitleCandidateRepository
+	Sets       library.SubtitleSetRepository
+	Cues       indexing.CueRepository
+	Jobs       indexing.JobRepository
+	Settings   settings.SettingsRepository
+	Searcher   search.Searcher
+	// Themes is the theme repository; nil means this wiring ships no theme
+	// capability (ThemeService methods return ErrUnsupported).
+	Themes theme.Repository
+	Tx     domain.TxManager
+}
+
+// NewApp wires the application layer. prober/extractor/parser/detector are the
+// runner's infrastructure ports; scanConcurrency caps the ffprobe pool (values
+// below 1 fall back to 4). tokens carries the token TTL and renewal interval
+// from configuration.
+func NewApp(repos *Repos, prober library.Prober, extractor indexing.SubtitleExtractor,
+	parser indexing.SubtitleParser, detector indexing.EncodingDetector,
+	hasher identity.PasswordHasher, issuer identity.TokenIssuer, clock domain.Clock,
+	tokens identity.TokenPolicy, scanConcurrency int) *App {
+
+	if scanConcurrency < 1 {
+		scanConcurrency = 4
+	}
+	app := &App{
+		Repos:           repos,
+		Prober:          prober,
+		Extractor:       extractor,
+		Parser:          parser,
+		Detector:        detector,
+		ScanConcurrency: scanConcurrency,
+		clock:           clock,
+	}
+	app.Users = NewIdentityService(repos.Users, hasher, issuer, clock, tokens)
+	app.Dirs = NewDirectoryService(repos.Dirs, clock)
+	app.Settings = NewSettingsService(repos.Settings, clock, repos.Tx)
+	app.Themes = NewThemeService(repos.Themes)
+	// Preset themes are seeded for new users after bootstrap. With Repos.Themes
+	// nil, Seed returns ErrUnsupported while the hook still attaches (it only
+	// logs a warning), so wiring needs no extra branch for this optional
+	// capability.
+	app.Users.SetAfterBootstrap(app.Themes.Seed)
+	// The runner is built before JobService: JobService drives it through the
+	// jobCanceller port (wake on create, cancel a running job). Worker depends
+	// only on the job repository, so this order has no cycle.
+	app.Worker = NewWorker(repos.Jobs)
+	app.Jobs = NewJobService(repos.Jobs, clock, app.Worker)
+	app.Scheduler = NewRescanScheduler(repos.Settings, app.Jobs, repos.Users, clock)
+	// A successful settings write makes the scheduler recompute immediately
+	// ("restart the interval from the moment the setting changed").
+	app.Settings.SetOnChange(app.Scheduler.Wake)
+	app.System = NewSystemService(repos.Users, repos.Settings, repos.Cues)
+	app.Runner = NewJobRunner(app)
+	app.Videos = NewVideoService(repos.Videos)
+	app.Subtitles = NewSubtitleService(repos.Sets, repos.Candidates, repos.Videos, clock, repos.Tx, app.Jobs)
+	app.Cues = NewCueService(repos.Cues, repos.Sets)
+	app.Search = NewSearchService(repos.Searcher, app.Settings)
+	app.Stream = NewStreamService(repos.Videos)
+	app.VTT = NewVTTService(repos.Cues, repos.Sets, repos.Videos)
+	// The play ticket can issue the original tier right away (no ffmpeg); the
+	// window sessions are injected by SetPlayback.
+	app.Playback = NewPlaybackService(repos.Videos, nil)
+	return app
 }

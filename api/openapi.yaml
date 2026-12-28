@@ -2,13 +2,22 @@ openapi: 3.1.0
 
 info:
   title: SubRewind API
-  version: 1.0.0
+  version: 1.1.0
   description: |
     The one and only interface definition between the SubRewind server and every client (the single source of truth).
 
-    Every error response, including the route-level ones, carries the `Error` body (`{"code","message"}`):
-    a request to a path that is not in this contract answers `404` with code `not_found`;
-    a request whose method is not registered on a contract path answers `405` with code `method_not_allowed`.
+    - Fully RESTful: resources are plural nouns, actions are HTTP methods; long-running operations are modelled as the `jobs` resource.
+    - No server-side sessions: every request carries its own credentials and its own pagination cursor; there are no login sessions and no search sessions.
+    - Error bodies are uniformly `{"code","message"}`; success and failure are expressed by the HTTP status code, whose semantics are strict — errors are never wrapped in a 200.
+    - Route-level failures carry the same `Error` body: an unknown path answers `404` with code `not_found`, and an unregistered method on a contract path answers `405` with code `method_not_allowed`.
+    - Highlight ranges are counted in UTF-16 code units.
+    - Playback is "decide the tier from the client's capabilities when playback is requested + HLS window streaming on the fly" (`POST /videos/{id}/play`); there is no "transcode first, play later" job and no output cache, and `Video` carries no `playback`.
+    - **Contract changes are made in place and shipped to every client together; there is no `/v2`**: a breaking change bumps the major version of `info.version`, and clients check the major version during the handshake (`system-info.contractVersion`). New endpoints and new optional fields do not bump the major version.
+    - **The source of subtitle data is the cues of a subtitle set (`subtitle-sets`), not subtitle files.** Subtitle files are merely import sources (`subtitle-candidates`); whether a source file changes afterwards does not trigger an automatic re-import (see `sourceChanged`).
+
+    Scope of this version: subtitle search, video playback (tier decided from the client's capabilities: original file / on-the-fly remux / on-the-fly transcode), subtitle sets (candidates / sets / cues), appearance themes (`themes`). Practice, recording, the expression library and LLMs are not part of this version.
+
+    Changes in 1.1.0: subtitle search, media directories, jobs, videos and playback, subtitle sets — all pure additions.
   license:
     name: AGPL-3.0-only
 
@@ -22,6 +31,13 @@ security:
 tags:
   - name: system
   - name: identity
+  - name: library
+  - name: jobs
+  - name: videos
+  - name: subtitles
+  - name: cues
+  - name: search
+  - name: media
   - name: settings
   - name: themes
   - name: grammar
@@ -136,6 +152,523 @@ paths:
         '204': { description: Signed out }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /search:
+    get:
+      tags: [search]
+      summary: Subtitle search
+      description: |
+        Stateless pagination: pass the returned `nextCursor` back verbatim to fetch the next page; there is no search session.
+        The candidate set has a coarse-filter cap; when it is hit, `truncated` is true and the user should be asked to narrow the scope (this is not an error).
+
+        **Search scope** is expressed by `directoryIds`: the scope is exactly the set of directories it names. Only videos in an enabled, indexed directory are
+        searchable; disabled directories never appear in results, regardless of `directoryIds`.
+        The scope travels with the request to the server — **never filter on the client**: client-side filtering breaks cursor pagination.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          description: |
+            Query string; `...` (three or more dots, or …) is a wildcard matching one or more arbitrary words
+            (span up to 16 words, never crossing a cue boundary). Wildcards at either end of the query are dropped;
+            when the query contains a wildcard it matches with "contains" semantics (the pattern may appear anywhere in the cue).
+          schema: { type: string, minLength: 1 }
+        - name: mode
+          in: query
+          schema:
+            type: string
+            enum: [exact, lemma]
+            default: lemma
+        - name: directoryIds
+          in: query
+          description: |
+            Restricts the directory scope: a comma-separated list of directory ids (whitespace around items is tolerated).
+            **Parameter absent = directories unrestricted**; **explicitly empty (`directoryIds=`) = the empty set**, i.e. every
+            video is excluded. Any item that is not an integer → 422; the item is never silently dropped
+            (otherwise "all non-numeric" would be treated as unrestricted, contradicting "the scope is an explicit choice").
+          schema: { type: string }
+        - name: filename
+          in: query
+          description: Filename keyword
+          schema: { type: string }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Search results
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SearchResponse' }
+        '422':
+          description: |
+            The query is invalid (empty `q`, a bare wildcard, an unparseable cursor), or the scope is invalid: `directoryIds` contains a
+            non-integer item, or **the scope is empty** (`directoryIds=`, nothing can ever match). An empty scope is treated as an
+            invalid request and **never** silently searches everything. Error code `validation_failed`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /media-directories:
+    get:
+      tags: [library]
+      summary: List media directories
+      responses:
+        '200':
+          description: The directory list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaDirectoryList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [library]
+      summary: Register a media directory
+      description: >-
+        `path` is an absolute path on the server, stored verbatim and checked
+        for existence at create time; an unusable path is 422.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateMediaDirectoryRequest' }
+      responses:
+        '201':
+          description: Registered
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaDirectory' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /media-directories/{directoryId}:
+    parameters:
+      - $ref: '#/components/parameters/DirectoryId'
+    get:
+      tags: [library]
+      summary: Directory detail
+      responses:
+        '200':
+          description: The directory
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaDirectory' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [library]
+      summary: Update a directory (alias / enabled / indexing scope / sort order)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateMediaDirectoryRequest' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MediaDirectory' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+    delete:
+      tags: [library]
+      summary: Remove a directory (cascades to derived data, never touches source files)
+      description: Runs in batches in the background and returns the job.
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /jobs:
+    get:
+      tags: [jobs]
+      summary: List jobs
+      parameters:
+        - name: state
+          in: query
+          schema: { $ref: '#/components/schemas/JobState' }
+        - name: type
+          in: query
+          schema: { $ref: '#/components/schemas/JobType' }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: The job list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/JobList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      tags: [jobs]
+      summary: Create a job (scan / rebuild index / rebuild lemma index / backfill lemmas)
+      description: |
+        Jobs chain automatically according to the `scan.autoNext` setting: a successful scan creates the index job,
+        and a finished index job creates the lemma index job.
+        A scan that meets an unreachable directory counts as failed: it does not chain, and waits for the user to handle it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateJobRequest' }
+      responses:
+        '202':
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /jobs/{jobId}:
+    parameters:
+      - $ref: '#/components/parameters/JobId'
+    get:
+      tags: [jobs]
+      summary: Job state and progress
+      responses:
+        '200':
+          description: The job
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [jobs]
+      summary: Cancel a job
+      responses:
+        '202':
+          description: Cancellation requested
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+
+  /videos:
+    get:
+      tags: [videos]
+      summary: List videos
+      parameters:
+        - name: directoryId
+          in: query
+          schema: { type: integer, format: int64 }
+        - name: path
+          in: query
+          description: Exact filter on the server-side path (used by clients deciding whether a file is already in the library)
+          schema: { type: string }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: The video list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VideoList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /videos/{videoId}:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+    get:
+      tags: [videos]
+      summary: Video detail (with subtitle sets and candidates)
+      responses:
+        '200':
+          description: Video detail
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/VideoDetail' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /videos/{videoId}/subtitle-sets:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+    get:
+      tags: [subtitles]
+      summary: The video's subtitle sets (at most one per language)
+      responses:
+        '200':
+          description: The subtitle set list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubtitleSetList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /videos/{videoId}/subtitle-candidates:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+    get:
+      tags: [subtitles]
+      summary: All subtitle candidates of the video, marked with whether they have been imported
+      responses:
+        '200':
+          description: The candidate list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubtitleCandidateList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    post:
+      tags: [subtitles]
+      summary: Register an external subtitle file as a candidate
+      description: |
+        Registers the candidate and immediately creates a set for it (when that language has no set yet).
+        When that language already has a set, the response is 409 — do not register again.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateSubtitleCandidateRequest' }
+      responses:
+        '201':
+          description: Registered (and the set created)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubtitleCandidate' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+
+  /subtitle-sets/{setId}:
+    parameters:
+      - $ref: '#/components/parameters/SetId'
+    patch:
+      tags: [subtitles]
+      summary: Update a subtitle set's user calibration (default set / offset / excluded)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/UpdateSubtitleSetRequest' }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SubtitleSet' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+    delete:
+      tags: [subtitles]
+      summary: Delete a subtitle set (together with its cues)
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /subtitle-sets/{setId}/cues:
+    parameters:
+      - $ref: '#/components/parameters/SetId'
+    get:
+      tags: [cues]
+      summary: All cues of a subtitle set
+      description: Returns the whole video ordered by `(startMs, id)` ascending; cues have no sequence number. Clients fetch this once when loading a video and then look up by time in memory.
+      responses:
+        '200':
+          description: The cue list
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CueList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: The set has not finished importing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /videos/{videoId}/subtitles/{setId}.vtt:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+      - $ref: '#/components/parameters/SetId'
+    get:
+      tags: [media]
+      summary: A subtitle set as WebVTT (for the browser track element)
+      description: Times have been converted using the set's offset.
+      responses:
+        '200':
+          description: WebVTT
+          content:
+            text/vtt:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: The set has not finished importing
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
+  /videos/{videoId}/stream:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+    get:
+      tags: [media]
+      summary: The original file as a media stream (Range supported)
+      description: |
+        Always returns the **original file** (no detection, no conversion); this is the URL handed out when
+        `POST /videos/{id}/play` decides `original`. The desktop client (mpv) uses it directly.
+        Whether a browser can decode it is the client's own decision — when it cannot, it uses the window stream of a play ticket instead.
+      responses:
+        '200':
+          description: Full content
+          headers:
+            Accept-Ranges: { schema: { type: string, example: bytes } }
+            Content-Length: { schema: { type: integer } }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '206':
+          description: Partial content
+          headers:
+            Content-Range: { schema: { type: string } }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /videos/{videoId}/play:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+    post:
+      tags: [media]
+      summary: 'Request playback: decide the tier from the client''s capabilities and issue a play ticket'
+      description: |
+        The decision is made at request time, entirely within one request:
+        1. the client **declares** its decoding capabilities (three sets of names, matched by equality);
+        2. the server picks the best tier within those capabilities; 3. it returns the ticket `{mode, url, startMs}`.
+
+        | `mode` | When | `url` points at | What the user sees |
+        |---|---|---|---|
+        | `original` | container + video + audio codecs are all within the declared capabilities, or **no capabilities declared** | the original file stream `GET /videos/{id}/stream` | instant, original quality |
+        | `remux` | every codec decodes, only the container is unknown | an HLS manifest (container swapped on the fly, streams copied) | about 1 s, original quality |
+        | `transcode` | the video codec cannot be decoded (video re-encoded), or video decodes but audio cannot (audio only re-encoded) | an HLS manifest (transcoded on the fly, H.264 High@4.1 / AAC) | playback starts in about 1–2 s, lower quality |
+
+        - **No declared capabilities = no detection = `original`** (the desktop mpv client needs zero parameters, zero changes and always gets original quality).
+        - Capabilities are matched by name equality (names as normalised by the server's ffprobe: containers `mp4/mkv/webm/mov`, video `h264/hevc/vp8/vp9/av1`,
+          audio `aac/mp3/opus/vorbis`…). Names the server does not know simply never match → the decision falls to a more conservative tier.
+          Names are case-insensitive and trimmed; an empty set means "no restriction on this item". A video without an audio track is not constrained by the audio set.
+        - **`startMs` is the window origin (original-file time)**: for `original` / `transcode` it equals the requested value; for `remux` it lands on the
+          nearest keyframe **before** the requested time (a stream copy can only start at a keyframe). Clients always convert with `original time = startMs + playback position`.
+        - `mode` is for logging and diagnostics only, **never shown to the user**.
+        - Idempotent: the same (video, tier, requested start) reuses the existing stream session (`200`); a new session yields `201`.
+        - When the target falls outside the current window, request this endpoint again for a new ticket (a new window); seeking within the window is done directly in the player.
+        - The window stream carries no subtitle tracks: subtitles go through `GET /videos/{id}/subtitles/{setId}.vtt`, unaffected.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlayRequest' }
+      responses:
+        '201':
+          description: A new stream session was created (remux / transcode)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlayTicket' }
+        '200':
+          description: '`original`, or an existing session was reused'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlayTicket' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422':
+          description: The request body is invalid, or the declared capabilities cannot play any stream this server could produce for that tier (see `unsupported_capabilities`)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                unsatisfiable:
+                  summary: Capabilities cannot be satisfied
+                  value:
+                    code: unsupported_capabilities
+                    message: 'unsupported: the declared capabilities cannot play any stream this server can produce'
+        '503':
+          description: 'Concurrent stream sessions are full (server capacity limit). **An explicit refusal, never queueing**: comes with `Retry-After`, simply retry later'
+          headers:
+            Retry-After: { schema: { type: integer, description: How many seconds to wait before retrying }, description: Seconds }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                tooMany:
+                  value:
+                    code: too_many_streams
+                    message: too many concurrent streams; retry later
+
+  /videos/{videoId}/play/{sessionId}/index.m3u8:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      tags: [media]
+      summary: The HLS manifest of a stream session
+      description: |
+        An EVENT playlist that grows as segments are produced; `ENDLIST` is written once ffmpeg has finished the source file.
+        Authentication is the same as every other endpoint (Cookie / Bearer); a session that does not belong to the current user is treated as 404.
+        The response carries `Cache-Control: no-store`: sessions are short-lived.
+        The manifest is usually available within 1 s after the ticket is returned; when it has not been produced yet the server waits briefly (up to 3 s) and then returns 404.
+      responses:
+        '200':
+          description: The HLS manifest (`application/vnd.apple.mpegurl`)
+          content:
+            application/vnd.apple.mpegurl:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /videos/{videoId}/play/{sessionId}/init.mp4:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+      - $ref: '#/components/parameters/SessionId'
+    get:
+      tags: [media]
+      summary: The fMP4 init segment of a stream session
+      description: 'The init segment referenced by the manifest''s `EXT-X-MAP`. `Cache-Control: no-store`; when not produced yet, waits briefly and then returns 404.'
+      responses:
+        '200':
+          description: The init segment (`video/mp4`)
+          content:
+            video/mp4:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /videos/{videoId}/play/{sessionId}/seg_{n}.m4s:
+    parameters:
+      - $ref: '#/components/parameters/VideoId'
+      - $ref: '#/components/parameters/SessionId'
+      - $ref: '#/components/parameters/SegmentNumber'
+    get:
+      tags: [media]
+      summary: Segment n of a stream session (fMP4)
+      description: |
+        `n` starts at 0, zero-padded to three digits (`seg_000.m4s`, `seg_001.m4s`…), identical to the URIs in the manifest.
+        Segments are about 2 s long; **when not produced yet the server waits briefly (up to 3 s) and then returns 404** — clients simply retry per HLS.
+        When the session's ffmpeg has already exited (finished or failed) and the segment still does not exist, 404 is returned immediately. `Cache-Control: no-store`.
+      responses:
+        '200':
+          description: The segment (`video/iso.segment`)
+          content:
+            video/iso.segment:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /settings:
     get:
       tags: [settings]
@@ -150,7 +683,10 @@ paths:
     patch:
       tags: [settings]
       summary: Update the cross-client settings
-      description: Only registered keys are accepted; unregistered keys get a 422. Client-side preferences such as keyboard shortcuts do not live on the server.
+      description: |
+        Only registered keys are accepted; unregistered keys get a 422. Client-side preferences such as keyboard shortcuts do not live on the server.
+        Nested objects are merged key by key: submitting `scan` with only `autoNext` leaves the other `scan.*` keys untouched.
+        `lemmaProcessor` is read-only and rejected here.
       requestBody:
         required: true
         content:
@@ -329,11 +865,52 @@ components:
         — page scripts need not take part and cannot read the token anyway.
 
   parameters:
+    DirectoryId:
+      name: directoryId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+    VideoId:
+      name: videoId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+    SetId:
+      name: setId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
+    JobId:
+      name: jobId
+      in: path
+      required: true
+      schema: { type: integer, format: int64 }
     ThemeId:
       name: themeId
       in: path
       required: true
       schema: { type: integer, format: int64 }
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      description: 'Stream session id (given by the ticket''s `url`; 32 lowercase hex digits). Sessions are short-lived: idle for 30 s and they expire, after which they are treated as 404'
+      schema: { type: string, pattern: '^[0-9a-f]{32}$' }
+    SegmentNumber:
+      name: n
+      in: path
+      required: true
+      description: Segment number, starting at 0; zero-padded to three digits in the URL
+      schema: { type: integer, minimum: 0 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque cursor; pass it back verbatim
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
 
   responses:
     Unauthorized:
@@ -374,15 +951,28 @@ components:
       type: object
       required: [contractVersion, serverVersion, userBootstrapped, languages]
       properties:
-        contractVersion: { type: string, example: 1.0.0, description: "This contract's info.version; a different major version means incompatible" }
+        contractVersion: { type: string, example: 1.1.0, description: "This contract's info.version; a different major version means incompatible" }
         serverVersion: { type: string, example: 0.1.0 }
         userBootstrapped:
           type: boolean
           description: Whether a user already exists (when false, the web client shows the first-time account creation flow)
         languages:
           type: array
-          description: Languages the server supports (models loaded by the language service)
+          description: Registered language processors
           items: { type: string, example: en }
+        lemmaProcessor:
+          type: string
+          description: Identity of the processor used when the lemma index was built
+        lemmaProcessorMismatch:
+          type: boolean
+          description: The current processor differs from the one the index was built with; lemma search is degraded to exact
+        lemmaIndex:
+          type: object
+          description: Lemma index progress; while incomplete the search page shows a percentage based on it
+          required: [total, done]
+          properties:
+            total: { type: integer, description: Total number of cues that need lemmatisation }
+            done: { type: integer, description: Number of cues already lemmatised }
 
     User:
       type: object
@@ -422,11 +1012,339 @@ components:
         tokenType: { type: string, enum: [Bearer] }
         expiresAt: { type: string, format: date-time }
 
+    MediaDirectory:
+      type: object
+      required: [id, path, enabled, indexScope, sortOrder, videoCount, cueCount, createdAt, updatedAt]
+      properties:
+        id: { type: integer, format: int64 }
+        path: { type: string, description: Path inside the container }
+        hostPathHint: { type: [string, 'null'], description: Host-side path hint, for clients to convert paths }
+        alias: { type: [string, 'null'] }
+        enabled: { type: boolean }
+        indexScope: { type: boolean }
+        sortOrder: { type: integer }
+        videoCount: { type: integer }
+        cueCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    MediaDirectoryList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/MediaDirectory' }
+
+    CreateMediaDirectoryRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+          description: >-
+            Absolute path on the server, stored exactly as sent (the server
+            never rewrites it; the web client cleans pasted input). The path
+            must exist and be a directory; otherwise the request is rejected
+            with 422.
+        hostPathHint: { type: string }
+        alias: { type: string }
+        indexScope: { type: boolean, default: true }
+
+    UpdateMediaDirectoryRequest:
+      type: object
+      properties:
+        hostPathHint: { type: [string, 'null'], description: Host-side path hint; null clears it }
+        alias: { type: [string, 'null'] }
+        enabled: { type: boolean }
+        indexScope: { type: boolean }
+        sortOrder: { type: integer }
+
+    JobType:
+      type: string
+      enum: [scan, reindex, rebuild-lemma, remove-directory, lemmatize]
+
+    JobState:
+      type: string
+      enum: [queued, running, succeeded, failed, cancelled, interrupted]
+
+    Job:
+      type: object
+      required: [id, type, state, createdAt]
+      properties:
+        id: { type: integer, format: int64 }
+        type: { $ref: '#/components/schemas/JobType' }
+        state: { $ref: '#/components/schemas/JobState' }
+        scope: { type: object, additionalProperties: true }
+        progress: { type: [number, 'null'], description: 0–1 }
+        detail: { type: [string, 'null'], description: The object currently being processed, or an explanation such as an unreachable directory }
+        error: { type: [string, 'null'] }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: [string, 'null'], format: date-time }
+        finishedAt: { type: [string, 'null'], format: date-time }
+
+    JobList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Job' }
+        nextCursor: { type: [string, 'null'] }
+
+    CreateJobRequest:
+      type: object
+      required: [type]
+      properties:
+        type: { $ref: '#/components/schemas/JobType' }
+        scope:
+          type: object
+          properties:
+            directoryIds:
+              type: array
+              items: { type: integer, format: int64 }
+            videoIds:
+              type: array
+              items: { type: integer, format: int64 }
+            langs:
+              type: array
+              items: { type: string }
+
+    Video:
+      type: object
+      required: [id, source, filename, state, createdAt, updatedAt]
+      properties:
+        id: { type: integer, format: int64 }
+        source: { type: string, enum: [local] }
+        directoryId: { type: [integer, 'null'], format: int64 }
+        path: { type: [string, 'null'] }
+        filename: { type: string }
+        size: { type: [integer, 'null'], format: int64 }
+        mtimeMs: { type: [integer, 'null'], format: int64 }
+        durationMs: { type: [integer, 'null'] }
+        container: { type: [string, 'null'], description: Container name as normalised by ffprobe (mp4/mkv/webm/mov/avi) }
+        videoCodec: { type: [string, 'null'], description: Codec name as normalised by ffprobe (h264/hevc/vp9/av1…) }
+        audioCodec: { type: [string, 'null'], description: Codec name as normalised by ffprobe (aac/ac3/opus…) }
+        state:
+          type: string
+          enum: [added, unchanged, changed, moved, removed, unsupported]
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+
+    VideoList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Video' }
+        nextCursor: { type: [string, 'null'] }
+
+    VideoDetail:
+      allOf:
+        - $ref: '#/components/schemas/Video'
+        - type: object
+          required: [sets, candidates]
+          properties:
+            sets:
+              type: array
+              description: At most one subtitle set per language
+              items: { $ref: '#/components/schemas/SubtitleSet' }
+            candidates:
+              type: array
+              description: Every subtitle source, scanned or registered by hand
+              items: { $ref: '#/components/schemas/SubtitleCandidate' }
+
+    PlayRequest:
+      type: object
+      description: |
+        Input of a playback request. Omitting all three capability sets = no detection = the original file (desktop client).
+        Names are matched by equality, case-insensitively; an empty array means "no restriction on this item".
+      properties:
+        startMs:
+          type: integer
+          minimum: 0
+          default: 0
+          description: Where in the original file playback should start (milliseconds). The actual start of the remux tier may be slightly earlier (it lands on a keyframe); the ticket's startMs is authoritative
+        containers:
+          type: array
+          items: { type: string }
+          description: Container names the client can decode, e.g. `[mp4, mkv, webm]`
+        videoCodecs:
+          type: array
+          items: { type: string }
+          description: Video codec names the client can decode, e.g. `[h264, hevc]`
+        audioCodecs:
+          type: array
+          items: { type: string }
+          description: Audio codec names the client can decode, e.g. `[aac, mp3]`
+
+    PlayTicket:
+      type: object
+      required: [mode, url, startMs]
+      properties:
+        mode:
+          type: string
+          enum: [original, remux, transcode]
+          description: The tier. For logging and diagnostics only, never shown to the user
+        url:
+          type: string
+          description: Playback URL (relative path). `original` is the original file stream; the others are HLS manifests loaded by the browser with hls.js or native HLS
+        startMs:
+          type: integer
+          description: Window origin (original-file time, milliseconds). Original time = startMs + playback position
+
+    SubtitleSet:
+      type: object
+      required: [id, videoId, lang, sourceCandidateId, offsetMs, isDefault, excluded, importState, importError, importedAt, sourceChanged]
+      properties:
+        id: { type: integer, format: int64 }
+        videoId: { type: integer, format: int64 }
+        lang: { type: string, description: Normalised BCP-47 primary tag; und when unknown }
+        sourceCandidateId:
+          type: [integer, 'null']
+          format: int64
+          description: Import source; null once the candidate has been deleted
+        offsetMs: { type: integer, description: Playback read-time offset; cue values themselves are never modified }
+        isDefault: { type: boolean, description: At most one default set per video }
+        excluded: { type: boolean, description: Excluded from search and automatic import }
+        importState:
+          type: string
+          enum: [pending, imported, failed]
+        importError: { type: [string, 'null'], description: Why import / regeneration failed }
+        importedAt: { type: [string, 'null'], format: date-time }
+        sourceChanged: { type: boolean, description: The source file's size/mtime differs from registration; re-importing is an explicit action }
+
+    SubtitleSetList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SubtitleSet' }
+
+    UpdateSubtitleSetRequest:
+      type: object
+      properties:
+        isDefault: { type: boolean }
+        offsetMs: { type: integer }
+        excluded: { type: boolean }
+
+    SubtitleCandidate:
+      type: object
+      required: [id, videoId, lang, kind, path, streamIndex, format, title, sourceChanged, imported]
+      properties:
+        id: { type: integer, format: int64 }
+        videoId: { type: integer, format: int64 }
+        lang: { type: [string, 'null'], description: Normalised BCP-47 primary tag; null when it cannot be identified }
+        kind: { type: string, enum: [external, embedded, uploaded] }
+        path: { type: [string, 'null'], description: File path of an external / uploaded candidate; null for embedded tracks }
+        streamIndex: { type: [integer, 'null'], description: Stream number of an embedded track; null for external / uploaded }
+        format: { type: string, enum: [srt, vtt, ass, ssa] }
+        title: { type: [string, 'null'] }
+        sourceChanged: { type: boolean }
+        imported: { type: boolean, description: Chosen as the source of some subtitle set (only these candidates produce cues) }
+
+    SubtitleCandidateList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SubtitleCandidate' }
+
+    CreateSubtitleCandidateRequest:
+      type: object
+      required: [path]
+      properties:
+        path: { type: string, description: Absolute path of the subtitle file on the server }
+        format: { type: string, enum: [srt, vtt, ass, ssa], description: Inferred from the extension when omitted }
+        lang: { type: string, description: Raw language tag (en / zh-Hans); und when omitted }
+
+    Cue:
+      type: object
+      required: [id, setId, startMs, endMs, text, updatedAt]
+      properties:
+        id: { type: integer, format: int64 }
+        setId: { type: integer, format: int64 }
+        startMs: { type: integer, description: Subtitle-set coordinates, original value }
+        endMs: { type: integer }
+        text: { type: string, description: Line breaks normalised to \n }
+        updatedAt: { type: string, format: date-time }
+
+    CueList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/Cue' }
+
+    Highlight:
+      type: object
+      required: [start, length]
+      properties:
+        start: { type: integer, description: Offset in UTF-16 code units }
+        length: { type: integer, description: Length in UTF-16 code units }
+
+    SearchHit:
+      type: object
+      required: [cueId, videoId, videoFilename, setId, startMs, endMs, text, highlights]
+      properties:
+        cueId: { type: integer, format: int64 }
+        videoId: { type: integer, format: int64 }
+        videoFilename: { type: string }
+        directoryAlias: { type: [string, 'null'] }
+        setId: { type: integer, format: int64, description: The subtitle set the hit cue belongs to }
+        startMs: { type: integer, description: Start in subtitle-set coordinates (milliseconds) }
+        endMs: { type: integer, description: End in subtitle-set coordinates (milliseconds) }
+        text: { type: string }
+        highlights:
+          type: array
+          items: { $ref: '#/components/schemas/Highlight' }
+
+    SearchResponse:
+      type: object
+      required: [items, truncated, lemmaDegraded]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/SearchHit' }
+        nextCursor: { type: [string, 'null'] }
+        truncated:
+          type: boolean
+          description: The candidate set hit the coarse-filter cap; results are incomplete, narrow the scope
+        lemmaDegraded:
+          type: boolean
+          description: The lemma index is inconsistent with the current processor; the search ran with exact semantics
+
     Settings:
       type: object
-      required: [targetLanguage, tts]
+      required: [targetLanguage, scan, search, tts]
       properties:
         targetLanguage: { type: string, example: en, description: Target learning language; only en is supported for now }
+        scan:
+          type: object
+          required: [autoNext, quickFingerprint, indexEmbedded, rescanInterval, importLanguages]
+          properties:
+            autoNext: { type: boolean, description: Automatically advance to the next stage once a stage completes }
+            quickFingerprint: { type: boolean, description: Quick fingerprinting; off by default }
+            indexEmbedded: { type: boolean, description: Index embedded subtitle tracks; off by default }
+            rescanInterval:
+              type: string
+              description: 'off / hourly / daily / weekly / custom:<seconds>'
+              example: off
+            importLanguages:
+              type: string
+              description: |
+                Which languages' candidates are automatically imported as sets when scanning: `target` (the target language only) / `all` /
+                a comma-separated list of language tags. Default `target`.
+              example: target
+        search:
+          type: object
+          required: [defaultMode]
+          properties:
+            defaultMode: { type: string, enum: [exact, lemma] }
         tts:
           type: object
           required: [url, cacheMaxMB]
@@ -439,12 +1357,25 @@ components:
               type: integer
               description: Audio cache size cap in MB; 0 = no caching
               example: 1024
+        lemmaProcessor: { type: string, readOnly: true, description: Identity of the processor used when the lemma index was built; set by the server, rejected in PATCH }
 
     SettingsPatch:
       type: object
-      description: Submit only the fields being changed; all three keys are optional, and omitted ones keep their current value
+      description: Submit only the fields being changed; every key is optional, and omitted ones keep their current value
       properties:
         targetLanguage: { type: string, enum: [en] }
+        scan:
+          type: object
+          properties:
+            autoNext: { type: boolean }
+            quickFingerprint: { type: boolean }
+            indexEmbedded: { type: boolean }
+            rescanInterval: { type: string }
+            importLanguages: { type: string }
+        search:
+          type: object
+          properties:
+            defaultMode: { type: string, enum: [exact, lemma] }
         tts:
           type: object
           properties:

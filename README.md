@@ -8,18 +8,18 @@ SubRewind 是一个自托管的英语学习系统，本仓库是它的**服务�
 
 ```
 浏览器（subrewind-web）
-    │ HTTP（OpenAPI 契约 v1.0.0）
+    │ HTTP（OpenAPI 契约 v1.1.0）
     ▼
 subrewind 服务端（Go，本仓库）──── 子进程 ────> 语言服务（Python 3.11 + spaCy，只听回环）
     │            │
     │            └── 代理转发 ──> 上游 TTS（用户自部署，OpenAI 兼容，如 Kokoro）
     ▼
-SQLite 数据目录（db / secrets / tts-cache / logs）
+SQLite 数据目录（db / secrets / tts-cache / streams / logs）
 ```
 
 ## 快速开始
 
-前置：Go、Node ≥ 24、Python 3.11。
+前置：Go、Node ≥ 24、Python 3.11；`ffmpeg` 与 `ffprobe`（扫描探测、内嵌字幕抽取与 HLS 窗口会话需要；原文件直出档不需要，缺失时这三项分别降级）。
 
 ```bash
 # 1. 服务端（127.0.0.1:28744，数据目录 ./data）
@@ -36,7 +36,7 @@ npm run dev
 
 浏览器打开 `http://localhost:35307`，首次使用在页面上创建管理员账号。
 
-语言服务的准备（一次性）：venv 建在本仓库 `.venv/`（含平台专属文件，macOS 与 Linux 不能共用同一目录；跨平台复用时 `deploy.sh` 会检测到并自动重建），含 spaCy 与 `en_core_web_sm` 模型。两种方式任选——手动 `python -m venv` + pip（步骤见部署指南 §2），或 `./deploy.sh start` 交给脚本用 uv 自动装。**开发实例要生效还须设 `SUBREWIND_LANGUAGESERVICE_PYTHON=.venv/bin/python`**（默认是 PATH 上的 `python3`，解释器没装 spaCy 时语法解析会静默降级 503，只有日志一条 Warn）。
+语言服务的准备（一次性）：venv 建在本仓库 `.venv/`（含平台专属文件，macOS 与 Linux 不能共用同一目录；跨平台复用时 `deploy.sh` 会检测到并自动重建），含 spaCy 与 `en_core_web_sm` 模型。两种方式任选——手动 `python -m venv` + pip（步骤见部署指南 §2），或 `./deploy.sh start` 交给脚本用 uv 自动装。**开发实例要生效还须设 `SUBREWIND_LANGUAGESERVICE_PYTHON=.venv/bin/python`**（默认是 PATH 上的 `python3`，解释器没装 spaCy 时语法解析会静默降级 503，只有日志一条 Warn；词形处理器则降级为「原样 + 例外词表」（`en/fallback-1`），检索随之降级为精确匹配并在响应里标 `lemmaDegraded`）。服务进程在线、但加载的 `server.py` 是缺少 `/lemmatize` 端点的旧版时（例如可执行文件旁残留着一份旧脚本），处理器身份同样如实回退为 `en/fallback-1`（首次用到时向 `/lemmatize` 发一次空批次探测，结果进程内缓存），检索降级、`system-info` 的 `lemmaProcessorMismatch` 置真，而不是标着 spaCy 身份静默写出原词索引。
 
 ## 服务端配置
 
@@ -45,7 +45,7 @@ npm run dev
 | 变量 | 默认值 | 说明 |
 |---|---|---|
 | `SUBREWIND_ADDR` | `127.0.0.1:28744` | HTTP 监听地址 |
-| `SUBREWIND_DATA_DIR` | `./data` | 数据目录（db / secrets / tts-cache / logs） |
+| `SUBREWIND_DATA_DIR` | `./data` | 数据目录（db / secrets / tts-cache / streams / logs） |
 | `SUBREWIND_LOG_LEVEL` | `info` | debug / info / warn / error。`info` 下记录 4xx 访问日志、5xx 与 panic 的错误日志（含原因）；2xx / 3xx 访问日志只在 `debug` 下记录 |
 | `SUBREWIND_LOG_FILE` | 未设 | 未设写 stdout（文本）；设了追加写该文件（JSON） |
 | `SUBREWIND_COOKIE_SECURE` | `auto` | Cookie Secure 位；auto 按请求是否 TLS 判定，也可 true / false |
@@ -55,6 +55,14 @@ npm run dev
 | `SUBREWIND_LANGUAGESERVICE_MODEL` | `en_core_web_sm` | spaCy 模型名（由 Python 侧读取） |
 | `SUBREWIND_TRUSTED_PROXIES` | 空 | 逗号分隔 CIDR 白名单（反代后取真实协议用）；非法项静默忽略 |
 | `SUBREWIND_CORS_ORIGINS` | 空 | 逗号分隔 origin 白名单，网页端分开部署时用；空 = CORS 关闭，非法项启动报错 |
+| `SUBREWIND_FFMPEG` | `ffmpeg` | ffmpeg 可执行路径（内嵌字幕抽取、HLS 窗口会话） |
+| `SUBREWIND_FFPROBE` | `ffprobe` | ffprobe 可执行路径（扫描探测、帧率探测） |
+| `SUBREWIND_SCAN_CONCURRENCY` | `4` | 扫描阶段 ffprobe 并发数（1–64，越界启动报错） |
+| `SUBREWIND_STREAM_IDLE_TIMEOUT` | `30s` | HLS 会话空闲超时；纯数字视为秒，必须 ≥ 1s |
+| `SUBREWIND_STREAM_MAX_SESSIONS` | `2` | 同时在跑的 HLS 会话上限（1–64）；超出回 503 + `Retry-After` |
+| `SUBREWIND_STREAM_READAHEAD` | `30` | 转码会话的读超前上限（秒，≥ 1） |
+| `SUBREWIND_HWACCEL` | `none` | 转码档硬件加速：none / qsv / vaapi / nvenc / videotoolbox；拼错启动报错，不静默退回软件编码 |
+| `SUBREWIND_HWACCEL_DEVICE` | `/dev/dri/renderD128` | qsv / vaapi 的设备节点 |
 
 ## 许可证
 

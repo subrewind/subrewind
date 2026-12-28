@@ -19,3 +19,6 @@ __pycache__/
 build/
 
 CLAUDE.local.md
+
+# agent worktrees and other harness scratch space
+/.claude/

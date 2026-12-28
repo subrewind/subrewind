@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Package languageservice manages the English language service (a Python
-// subprocess driven over HTTP) used for grammar parsing. Failure to start the
-// subprocess does not block server startup; the parse endpoint degrades to 503.
+// subprocess driven over HTTP) used for lemmatization and grammar parsing.
+// Failure to start the subprocess does not block server startup: the processor
+// falls back to pass-through lemmatization and the parse endpoint degrades to
+// 503.
 package languageservice
 
 import (
@@ -90,11 +92,11 @@ func NewManager(python, scriptPath string, logger *slog.Logger) *Manager {
 // Start launches the language service and waits synchronously for the ready
 // line or the timeout (default 30s, including model loading). A nil return means
 // the service is available. Errors are for logging only: the caller logs a
-// warning and must not block server startup, since the parse endpoint degrades
-// to 503. Once a start attempt has failed, Start keeps returning that error
-// without retrying; recovery requires a server restart. Runtime crashes are
-// handled by watchProcess, which relaunches with exponential backoff up to
-// maxRestarts times and stays degraded afterwards.
+// warning and must not block server startup, since lemmatization degrades to
+// pass-through and the parse endpoint to 503. Once a start attempt has failed,
+// Start keeps returning that error without retrying; recovery requires a
+// server restart. Runtime crashes are handled by watchProcess, which relaunches
+// with exponential backoff up to maxRestarts times and stays degraded afterwards.
 func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -307,6 +309,62 @@ func (m *Manager) Available() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.available
+}
+
+// lemmatizeReq is the JSON body sent to the /lemmatize endpoint.
+type lemmatizeReq struct {
+	Tokens []string `json:"tokens"`
+}
+
+// lemmatizeResp mirrors the /lemmatize response: one entry per request token,
+// each holding that token's lemmas (one-to-many).
+type lemmatizeResp struct {
+	Lemmas [][]string `json:"lemmas"`
+}
+
+// Lemmatize lemmatizes a batch of tokens; the result is index-aligned with
+// tokens. An unavailable service or a failed request yields an error, and the
+// caller degrades (returns the tokens as-is).
+func (m *Manager) Lemmatize(ctx context.Context, tokens []string) ([][]string, error) {
+	m.mu.Lock()
+	available, port := m.available, m.port
+	m.mu.Unlock()
+	if !available {
+		return nil, errors.New("languageservice unavailable")
+	}
+	body, err := json.Marshal(lemmatizeReq{Tokens: tokens})
+	if err != nil {
+		return nil, err
+	}
+	url := fmt.Sprintf("http://127.0.0.1:%d/lemmatize", port)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		m.markCrashed("lemmatize request failed", err)
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("lemmatize: status %d", resp.StatusCode)
+	}
+	var out lemmatizeResp
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<20)).Decode(&out); err != nil {
+		m.markCrashed("lemmatize decode failed", err)
+		return nil, err
+	}
+	// Index alignment is the contract the processor relies on to map a lemma
+	// back to its token; a misaligned batch must not be used.
+	if len(out.Lemmas) != len(tokens) {
+		return nil, fmt.Errorf("lemmatize: response length %d != request %d", len(out.Lemmas), len(tokens))
+	}
+	return out.Lemmas, nil
 }
 
 // parseReq is the JSON body sent to the /parse endpoint.

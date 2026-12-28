@@ -21,9 +21,13 @@ import (
 	"github.com/subrewind/subrewind/internal/config"
 	"github.com/subrewind/subrewind/internal/domain"
 	"github.com/subrewind/subrewind/internal/domain/identity"
+	"github.com/subrewind/subrewind/internal/domain/language"
 	infauth "github.com/subrewind/subrewind/internal/infrastructure/auth"
+	inflang "github.com/subrewind/subrewind/internal/infrastructure/language/en"
 	ls "github.com/subrewind/subrewind/internal/infrastructure/languageservice"
+	infmedia "github.com/subrewind/subrewind/internal/infrastructure/media"
 	infsq "github.com/subrewind/subrewind/internal/infrastructure/sqlite"
+	infsub "github.com/subrewind/subrewind/internal/infrastructure/subtitle"
 	inftts "github.com/subrewind/subrewind/internal/infrastructure/tts"
 	httpx "github.com/subrewind/subrewind/internal/interfaces/http"
 )
@@ -99,11 +103,12 @@ func runServe() error {
 	}
 
 	// The language service (Python + spaCy subprocess) must not block startup: when it fails
-	// to come up, grammar endpoints answer 503 instead.
+	// to come up, grammar endpoints answer 503, and the lemma processor falls back to its
+	// exception list (en/fallback-1), which degrades lemma search to exact matching.
 	langSvc := ls.NewManager(cfg.LanguageServicePython, findLanguageServiceScript(), logger)
 	startCtx, startCancel := context.WithTimeout(context.Background(), ls.DefaultStartTimeout)
 	if err := langSvc.Start(startCtx); err != nil {
-		logger.Warn("language service unavailable; grammar parsing will answer 503",
+		logger.Warn("language service unavailable; grammar parsing will answer 503 and lemma search degrades to exact",
 			"python", cfg.LanguageServicePython, "err", err)
 	} else {
 		logger.Info("language service started", "identity", langSvc.Identity())
@@ -111,27 +116,77 @@ func runServe() error {
 	startCancel()
 	defer langSvc.Stop()
 
+	// The English lemma processor is registered process-wide. With spaCy up it
+	// identifies as en/spacy-<version>; when the language service failed to start
+	// it degrades to the exception list (en/fallback-1) and lemma search falls
+	// back to exact matching — search must not become unavailable because the
+	// subprocess is down.
+	registry := language.NewRegistry()
+	registry.Register(inflang.NewWithService(langSvc))
+	language.SetDefaultRegistry(registry)
+
 	secret, err := infauth.LoadOrCreateSecret(cfg.DataDir)
 	if err != nil {
 		return err
 	}
 
 	repos := &application.Repos{
-		Users:    infsq.NewUserRepository(db),
-		Settings: infsq.NewSettingsRepository(db),
-		Themes:   infsq.NewThemeRepository(db),
-		Tx:       infsq.NewTxManager(db),
+		Users:      infsq.NewUserRepository(db),
+		Dirs:       infsq.NewMediaDirectoryRepository(db),
+		Videos:     infsq.NewVideoRepository(db),
+		Candidates: infsq.NewSubtitleCandidateRepository(db),
+		Sets:       infsq.NewSubtitleSetRepository(db),
+		Cues:       infsq.NewCueRepository(db),
+		Jobs:       infsq.NewJobRepository(db),
+		Settings:   infsq.NewSettingsRepository(db),
+		Searcher:   infsq.NewSearcher(db),
+		Themes:     infsq.NewThemeRepository(db),
+		Tx:         infsq.NewTxManager(db),
 	}
 	app := application.NewApp(
 		repos,
+		infmedia.NewFFProbe(cfg.FFprobe, 30*time.Second),
+		infmedia.NewFFmpeg(cfg.FFmpeg),
+		infsub.NewParser(),
+		infsub.NewDetector(),
 		infauth.NewArgon2Hasher(),
 		infauth.NewJWTIssuer(secret),
 		domain.RealClock(),
 		identity.TokenPolicy{TTL: cfg.TokenTTL, RenewAfter: cfg.TokenRenewAfter},
+		cfg.ScanConcurrency,
 	)
 	app.SetLogger(logger)
 	app.SetGrammar(langSvc)
 	app.SetTTS(inftts.NewFileCache(filepath.Join(cfg.DataDir, "tts-cache"), logger))
+
+	// HLS window sessions live under <DataDir>/streams (the previous run's
+	// leftovers are cleared at startup); hardware acceleration comes from
+	// configuration, which already rejects unknown values.
+	hwAccel, _ := infmedia.ParseHardwareAcceleration(cfg.HardwareAcceleration)
+	if err := app.SetPlayback(filepath.Join(cfg.DataDir, "streams"),
+		infmedia.NewStreamer(cfg.FFmpeg, hwAccel, cfg.HWAccelDevice).WithProbe(cfg.FFprobe),
+		cfg.StreamIdleTimeout, cfg.StreamMaxSessions, cfg.StreamReadAheadSec); err != nil {
+		return err
+	}
+	defer app.StreamSessions.Close()
+
+	app.Worker.SetRunner(app.Runner)
+	app.Worker.SetLogger(logger)
+	app.Scheduler.SetLogger(logger)
+
+	// Startup recovery: jobs left running or queued by a previous process become
+	// interrupted, so the user can retry or drop them instead of watching them
+	// hang forever.
+	if n, err := app.Jobs.MarkInterruptedAtStartup(context.Background()); err != nil {
+		logger.Warn("mark interrupted jobs failed", "err", err)
+	} else if n > 0 {
+		logger.Info("interrupted jobs marked", "count", n)
+	}
+
+	app.Worker.Start()
+	defer app.Worker.Stop()
+	app.Scheduler.Start()
+	defer app.Scheduler.Stop()
 
 	authn := httpx.NewAuthenticator(app, cfg.CookieSecure, cfg.TrustedProxies)
 	server := httpx.NewServer(app, authn, cfg.CORSOrigins)
