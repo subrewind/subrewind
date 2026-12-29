@@ -162,7 +162,15 @@ func runServe() error {
 		cfg.ScanConcurrency,
 	)
 	app.SetLogger(logger)
-	app.SetGrammar(langSvc)
+	// Grammar parsing has two paths: the built-in subprocess above, and a
+	// per-user external service (settings key language.url) that the use case
+	// selects on every request. The external client needs no Start: it holds no
+	// process, only an http.Client, so one line says it is wired. A configured
+	// external service is never used for the lemma index — the subprocess above
+	// remains the only lemma source.
+	remoteLang := ls.NewRemoteManager()
+	logger.Info("external language service support enabled (settings key language.url)")
+	app.SetGrammar(langSvc, remoteLang)
 	app.SetTTS(inftts.NewFileCache(filepath.Join(cfg.DataDir, "tts-cache"), logger))
 
 	// HLS window sessions live under <DataDir>/streams (the previous run's

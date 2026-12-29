@@ -406,44 +406,58 @@ func (m *Manager) Parse(ctx context.Context, sentence string) (*grammar.ParseRes
 		return nil, fmt.Errorf("parse: status %d", resp.StatusCode)
 	}
 	var out grammar.ParseResult
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxParseResponseBytes)).Decode(&out); err != nil {
 		m.markCrashed("parse decode failed", err)
 		return nil, err
 	}
-	if len(out.Tokens) == 0 {
-		return nil, errors.New("parse: empty tokens")
+	// Response sanity checks are shared with the remote (language.url) path: see
+	// validateParseResult.
+	if err := validateParseResult(&out); err != nil {
+		return nil, err
 	}
-	// Response sanity checks: every head index in range, exactly one root, one
-	// fewer dependency edge than tokens, and each edge label matching the token's
-	// dep. The service and this process are separate programs, so this validation
-	// is the only guarantee of the contract; the frontend indexes tokens by these
-	// invariants and any violation would draw broken or out-of-range graphs.
+	return &out, nil
+}
+
+// validateParseResult enforces the parse contract on a decoded response, for
+// both the built-in subprocess and an external service: at least one token,
+// every token's i equal to its position and its head in range, exactly one
+// root, one fewer dependency edge than tokens, and each edge label matching the
+// dependent token's dep. The service and this process are separate programs, so
+// this validation is the only guarantee of the contract; the frontend indexes
+// tokens by these invariants and any violation would draw broken or
+// out-of-range graphs. It is one function on purpose: two copies of the same
+// invariants would drift, and the remote path must reject exactly what the
+// local path rejects.
+func validateParseResult(out *grammar.ParseResult) error {
+	if len(out.Tokens) == 0 {
+		return errors.New("parse: empty tokens")
+	}
 	n := len(out.Tokens)
 	roots := 0
 	for i := range out.Tokens {
 		t := &out.Tokens[i]
 		if t.I != i || t.Head < 0 || t.Head >= n {
-			return nil, fmt.Errorf("parse: token %d has inconsistent i/head (%d/%d)", i, t.I, t.Head)
+			return fmt.Errorf("parse: token %d has inconsistent i/head (%d/%d)", i, t.I, t.Head)
 		}
 		if t.IsRoot {
 			roots++
 		}
 	}
 	if roots != 1 {
-		return nil, fmt.Errorf("parse: expected exactly one root, got %d", roots)
+		return fmt.Errorf("parse: expected exactly one root, got %d", roots)
 	}
 	if len(out.Dependencies) != n-1 {
-		return nil, fmt.Errorf("parse: expected %d dependencies, got %d", n-1, len(out.Dependencies))
+		return fmt.Errorf("parse: expected %d dependencies, got %d", n-1, len(out.Dependencies))
 	}
 	for _, d := range out.Dependencies {
 		if d.From < 0 || d.From >= n || d.To < 0 || d.To >= n || d.From == d.To {
-			return nil, fmt.Errorf("parse: dependency %d->%d out of range", d.From, d.To)
+			return fmt.Errorf("parse: dependency %d->%d out of range", d.From, d.To)
 		}
 		if out.Tokens[d.To].Dep != d.Label {
-			return nil, fmt.Errorf("parse: dependency label %q disagrees with token dep %q", d.Label, out.Tokens[d.To].Dep)
+			return fmt.Errorf("parse: dependency label %q disagrees with token dep %q", d.Label, out.Tokens[d.To].Dep)
 		}
 	}
-	return &out, nil
+	return nil
 }
 
 // markCrashed flags the service unavailable after a failed request so that

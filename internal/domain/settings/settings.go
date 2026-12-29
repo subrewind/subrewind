@@ -46,6 +46,13 @@ const (
 	// KeyTTSCacheMaxMB is the audio cache cap (MB); 0 = no cache. Past the cap
 	// the least recently used files are evicted.
 	KeyTTSCacheMaxMB Key = "tts.cacheMaxMB"
+	// KeyLanguageURL is the base URL of an external language service (same
+	// /parse contract as the built-in spaCy subprocess); empty = not configured,
+	// which is the normal state, not an error: grammar parsing then goes through
+	// the built-in subprocess. Only the grammar parse path honours it — the
+	// lemma processor stays on the subprocess, because its identity is recorded
+	// per index and a per-user service would break that handshake.
+	KeyLanguageURL Key = "language.url"
 	// KeyLemmaProcessor identifies the language processor build that produced
 	// the lemma index. It is read-only: only the rebuild-lemma job writes it,
 	// and the handshake compares it against the running processor's Identity to
@@ -76,6 +83,7 @@ var Defaults = map[Key]string{
 	KeySearchMode:          "lemma",
 	KeyTTSURL:              "",
 	KeyTTSCacheMaxMB:       "1024",
+	KeyLanguageURL:         "",
 }
 
 // Writable reports whether a key may be written through PATCH. lemmaProcessor
@@ -84,7 +92,7 @@ var Defaults = map[Key]string{
 func Writable(k Key) bool {
 	switch k {
 	case KeyTargetLanguage, KeyScanAutoNext, KeyScanQuickFP, KeyScanEmbedded, KeyScanRescan,
-		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB:
+		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB, KeyLanguageURL:
 		return true
 	}
 	return false
@@ -104,8 +112,8 @@ func Validate(k Key, v string) bool {
 		return validImportLanguages(v)
 	case KeySearchMode:
 		return v == "exact" || v == "lemma"
-	case KeyTTSURL:
-		return validTTSURL(v)
+	case KeyTTSURL, KeyLanguageURL:
+		return validServiceURL(v)
 	case KeyTTSCacheMaxMB:
 		return validTTSCacheMaxMB(v)
 	}
@@ -128,15 +136,18 @@ func validRescanInterval(v string) bool {
 	return err == nil && secs > 0
 }
 
-// validTTSURL validates tts.url: empty (not configured), or an http(s) URL with
-// a non-empty host.
+// validServiceURL validates the upstream service URL settings (tts.url,
+// language.url): empty (not configured — the normal state, the server then
+// uses what it has built in or answers "not configured"), or an http(s) URL
+// with a non-empty host.
 //
 // The server uses this value to build the upstream address it sends requests
 // to, so only http / https are allowed: schemes like file:// or gopher:// are
 // never requested through http.Client, but allowing them would blur what a
 // "legal URL" means elsewhere. The trailing slash is removed at normalization
-// time (NormalizeTTSURL); validation only decides legality.
-func validTTSURL(v string) bool {
+// time (NormalizeTTSURL / NormalizeLanguageURL); validation only decides
+// legality.
+func validServiceURL(v string) bool {
 	if v == "" {
 		return true
 	}
@@ -150,6 +161,19 @@ func validTTSURL(v string) bool {
 // NormalizeTTSURL strips the trailing slash so the upstream path is always
 // spelled <url>/v1/audio/speech.
 func NormalizeTTSURL(v string) string {
+	return trimServiceURL(v)
+}
+
+// NormalizeLanguageURL strips the trailing slash so the upstream path is always
+// spelled <url>/parse. The empty string stays empty: that is the "fall back to
+// the built-in subprocess" marker and must not be turned into anything else.
+func NormalizeLanguageURL(v string) string {
+	return trimServiceURL(v)
+}
+
+// trimServiceURL is the shared body of the two URL normalizers: strip the
+// surrounding whitespace, then every trailing slash.
+func trimServiceURL(v string) string {
 	return strings.TrimRight(strings.TrimSpace(v), "/")
 }
 

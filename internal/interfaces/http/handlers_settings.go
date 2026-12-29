@@ -31,10 +31,10 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) error
 }
 
 // nestedSettingKeys are the top-level names the contract declares as nested
-// objects (Settings: scan / search / tts). Every other top-level name is a
-// scalar. Nesting is decided by this membership rather than per-name branches,
-// so a new nested section in the contract only needs one entry here.
-var nestedSettingKeys = map[string]bool{"scan": true, "search": true, "tts": true}
+// objects (Settings: scan / search / tts / language). Every other top-level
+// name is a scalar. Nesting is decided by this membership rather than per-name
+// branches, so a new nested section in the contract only needs one entry here.
+var nestedSettingKeys = map[string]bool{"scan": true, "search": true, "tts": true, "language": true}
 
 // handlePatchSettings flattens the request body into storage names → values
 // before the use case validates them against the whitelist. Nested objects are
@@ -96,6 +96,7 @@ func writeSettings(w http.ResponseWriter, m map[string]string) error {
 		},
 		"search":         map[string]any{"defaultMode": get("search.defaultMode")},
 		"tts":            map[string]any{"url": get("tts.url"), "cacheMaxMB": cacheMaxMB},
+		"language":       map[string]any{"url": get("language.url")},
 		"lemmaProcessor": get("lemmaProcessor"),
 	})
 }

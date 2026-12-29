@@ -25,7 +25,7 @@ func TestDefaultsAreValidAndWritable(t *testing.T) {
 	// Defaults is exactly the writable set: one more is an un-trimmed feature,
 	// one fewer is a lost feature.
 	for _, k := range []Key{KeyTargetLanguage, KeyScanAutoNext, KeyScanQuickFP, KeyScanEmbedded, KeyScanRescan,
-		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB} {
+		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB, KeyLanguageURL} {
 		if _, ok := Defaults[k]; !ok {
 			t.Errorf("key %s missing from Defaults", k)
 		}
@@ -33,8 +33,8 @@ func TestDefaultsAreValidAndWritable(t *testing.T) {
 	if _, ok := Defaults[KeyLemmaProcessor]; ok {
 		t.Errorf("%s is read-only and must not have a default", KeyLemmaProcessor)
 	}
-	if len(Defaults) != 9 {
-		t.Errorf("Defaults has %d keys, want 9: %v", len(Defaults), Defaults)
+	if len(Defaults) != 10 {
+		t.Errorf("Defaults has %d keys, want 10: %v", len(Defaults), Defaults)
 	}
 	want := map[Key]string{
 		KeyTargetLanguage:      "en",
@@ -46,6 +46,7 @@ func TestDefaultsAreValidAndWritable(t *testing.T) {
 		KeySearchMode:          "lemma",
 		KeyTTSURL:              "",
 		KeyTTSCacheMaxMB:       "1024",
+		KeyLanguageURL:         "",
 	}
 	for k, v := range want {
 		if Defaults[k] != v {
@@ -56,14 +57,15 @@ func TestDefaultsAreValidAndWritable(t *testing.T) {
 
 func TestWritable(t *testing.T) {
 	for _, k := range []Key{KeyTargetLanguage, KeyScanAutoNext, KeyScanQuickFP, KeyScanEmbedded, KeyScanRescan,
-		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB} {
+		KeyScanImportLanguages, KeySearchMode, KeyTTSURL, KeyTTSCacheMaxMB, KeyLanguageURL} {
 		if !Writable(k) {
 			t.Errorf("%s must be writable", k)
 		}
 	}
 	// The read-only key, keys removed during the scope cut, sub-paths, and the
-	// empty key must all be unwritable.
-	for _, k := range []Key{KeyLemmaProcessor, "export.path", "export.autoGenerate", "tts.voice", "tts.url.x", "scan.importlanguages", ""} {
+	// empty key must all be unwritable. language.url is the only language key:
+	// the bare section name and the lemma path are not settings.
+	for _, k := range []Key{KeyLemmaProcessor, "export.path", "export.autoGenerate", "tts.voice", "tts.url.x", "scan.importlanguages", "language", "language.lemma", ""} {
 		if Writable(k) {
 			t.Errorf("%q must not be writable", k)
 		}
@@ -231,6 +233,38 @@ func TestNormalizeTTSURL(t *testing.T) {
 	for in, want := range cases {
 		if got := NormalizeTTSURL(in); got != want {
 			t.Errorf("NormalizeTTSURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// language.url shares the URL rule with tts.url (same normalizer body): empty
+// is the built-in-subprocess fallback, otherwise http(s) with a host. The
+// normalization decides which <url>/parse is requested, so the empty string —
+// the fallback marker — must survive it unchanged rather than become "/" or
+// similar.
+func TestValidateAndNormalizeLanguageURL(t *testing.T) {
+	for _, v := range []string{"", "http://127.0.0.1:8080", "https://lang.example.com/", "http://localhost:8000/spacy/"} {
+		if !Validate(KeyLanguageURL, v) {
+			t.Errorf("language.url %q must be valid", v)
+		}
+	}
+	for _, v := range []string{"127.0.0.1:8080", "ftp://x/", "http://", "://bad", "lang.example.com", "/"} {
+		if Validate(KeyLanguageURL, v) {
+			t.Errorf("language.url %q must be invalid", v)
+		}
+	}
+	// "/" alone: a host is required, so it is rejected; but a valid URL with a
+	// path keeps the path and loses the trailing slash.
+	cases := map[string]string{
+		"http://a:1/":           "http://a:1",
+		"http://a:1//":          "http://a:1",
+		"  http://a:1/spacy/  ": "http://a:1/spacy",
+		"":                      "",
+		"   ":                   "",
+	}
+	for in, want := range cases {
+		if got := NormalizeLanguageURL(in); got != want {
+			t.Errorf("NormalizeLanguageURL(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

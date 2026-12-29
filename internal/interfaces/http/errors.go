@@ -15,6 +15,7 @@ import (
 
 	"github.com/subrewind/subrewind/internal/application"
 	"github.com/subrewind/subrewind/internal/domain"
+	"github.com/subrewind/subrewind/internal/domain/grammar"
 	"github.com/subrewind/subrewind/internal/domain/tts"
 )
 
@@ -40,10 +41,12 @@ var errPayloadTooLarge = errors.New("payload too large")
 //
 //	ErrTooManyStreams             → 503 too_many_streams (+ Retry-After: 5)
 //	ErrUnsupportedCapabilities    → 422 unsupported_capabilities
-//	ErrLanguageServiceUnavailable → 503 language_service_unavailable
+//	ErrLanguageServiceUnavailable → 503 language_service_unavailable (built-in subprocess only; restart recovers)
+//	Language upstream timeout     → 504 language_upstream_timeout (external service, language.url)
+//	*grammar.UpstreamError etc.   → 502 language_upstream_error (external service, language.url)
 //	tts.ErrNotConfigured          → 422 tts_not_configured
-//	*tts.UpstreamError            → 502 tts_upstream_error
 //	TTS upstream timeout          → 504 tts_upstream_timeout
+//	*tts.UpstreamError            → 502 tts_upstream_error
 //	ErrOnlineSubtitleExists       → 409 online_subtitle_exists
 //	ErrUnsupportedPageURL         → 422 unsupported_page_url
 //	ErrUnsupportedSubtitleFormat  → 422 unsupported_subtitle_format
@@ -73,6 +76,13 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		code, status = "unsupported_capabilities", http.StatusUnprocessableEntity
 	case errors.Is(err, application.ErrLanguageServiceUnavailable):
 		code, status = "language_service_unavailable", http.StatusServiceUnavailable
+	// The external language service (language.url). Timeout first: like the TTS
+	// branches below, a timeout is also "unreachable" and 504 is the more
+	// accurate answer. These two must stay ahead of the generic branches.
+	case isLanguageUpstreamTimeout(err):
+		code, status = "language_upstream_timeout", http.StatusGatewayTimeout
+	case isLanguageUpstreamError(err):
+		code, status = "language_upstream_error", http.StatusBadGateway
 	case errors.Is(err, tts.ErrNotConfigured):
 		code, status = "tts_not_configured", http.StatusUnprocessableEntity
 	case isTTSUpstreamTimeout(err):
@@ -121,6 +131,29 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	_ = writeJSON(w, status, ErrorBody{Code: code, Message: message})
 }
 
+// isLanguageUpstreamTimeout reports a timeout of the external language service
+// (http.Client.Timeout or a ctx deadline). It must run before
+// isLanguageUpstreamError, for the same reason as the TTS pair.
+func isLanguageUpstreamTimeout(err error) bool {
+	var uu *grammar.UpstreamUnreachableError
+	if !errors.As(err, &uu) {
+		return false
+	}
+	return upstreamTimedOut(uu.Err)
+}
+
+// isLanguageUpstreamError reports an external language service failure: the
+// service answered something it should not have (*grammar.UpstreamError) or
+// could not be reached (*grammar.UpstreamUnreachableError, non-timeout).
+func isLanguageUpstreamError(err error) bool {
+	var ue *grammar.UpstreamError
+	if errors.As(err, &ue) {
+		return true
+	}
+	var uu *grammar.UpstreamUnreachableError
+	return errors.As(err, &uu)
+}
+
 // isTTSUpstreamTimeout reports a TTS upstream timeout (http.Client.Timeout or a
 // ctx deadline). It must run before isTTSUpstreamError: a timeout's underlying
 // error is also a net.Error and both mean "upstream's fault", but 504 is more
@@ -131,11 +164,7 @@ func isTTSUpstreamTimeout(err error) bool {
 	if !errors.As(err, &ue) {
 		return false
 	}
-	var ne net.Error
-	if errors.As(ue.Err, &ne) && ne.Timeout() {
-		return true
-	}
-	return errors.Is(ue.Err, context.DeadlineExceeded)
+	return upstreamTimedOut(ue.Err)
 }
 
 // isTTSUpstreamError reports a TTS upstream failure: the upstream returned
@@ -148,6 +177,18 @@ func isTTSUpstreamError(err error) bool {
 	}
 	var uu *tts.UpstreamUnreachableError
 	return errors.As(err, &uu)
+}
+
+// upstreamTimedOut reports whether the error a client returned for a failed
+// request is a timeout: either net.Error.Timeout() (http.Client.Timeout, a
+// dial timeout) or the request context's deadline. The two upstream types
+// (tts, grammar) wrap the client error the same way, so the test is shared.
+func upstreamTimedOut(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, context.DeadlineExceeded)
 }
 
 // errorLogger returns the logger for HTTP-layer events; a Server without one

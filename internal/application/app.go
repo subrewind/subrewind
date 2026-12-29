@@ -45,8 +45,10 @@ type App struct {
 	Playback       *PlaybackService
 	StreamSessions *StreamSessions
 	// Grammar is the grammar parsing use case (POS tags + dependency tree). The
-	// language service is a process-level resource and is not built in NewApp:
-	// wiring injects it via SetGrammar. Left nil, the parse endpoint answers 503.
+	// built-in language service is a process-level resource and is not built in
+	// NewApp: wiring injects it via SetGrammar, together with the client for a
+	// user's external service (language.url). Left nil, the parse endpoint
+	// answers 503.
 	Grammar *GrammarService
 	// TTS is the speech synthesis use case (proxy to the user-configured
 	// OpenAI-compatible service plus an audio cache under the data directory).
@@ -96,12 +98,15 @@ func (a *App) SetLogger(l *slog.Logger) {
 	}
 }
 
-// SetGrammar injects the grammar parsing use case (the language service itself
-// is started by wiring, and the lemma processor shares the same subprocess).
-// Call during wiring; without it app.Grammar stays nil and the parse endpoint
-// returns 503.
-func (a *App) SetGrammar(parser GrammarParser) {
-	a.Grammar = NewGrammarService(parser)
+// SetGrammar injects the grammar parsing use case. parser is the built-in
+// language service (started by wiring; the lemma processor shares the same
+// subprocess). remote is the client for a user's external service (settings
+// key language.url); nil means the setting is ignored and only the built-in
+// path exists. The settings source is the app's own SettingsService, so the
+// per-user URL is read on every parse. Call during wiring; without it
+// app.Grammar stays nil and the parse endpoint returns 503.
+func (a *App) SetGrammar(parser GrammarParser, remote RemoteGrammarParser) {
+	a.Grammar = NewGrammarService(parser, remote, a.Settings)
 }
 
 // SetTTS injects the speech synthesis use case; cache is the audio cache (nil =
