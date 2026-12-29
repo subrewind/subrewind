@@ -19,7 +19,8 @@ import (
 // stdlib HTTP server) that honors the real server.py stdout contract without
 // needing spaCy. mode selects the failure being exercised: ok, no-spacy (exits 1
 // at startup), slow (never becomes ready), crash-after-ready, parse-bad
-// (inconsistent parse response).
+// (inconsistent parse response), parse-forest (a two-sentence parse with two
+// roots, the shape spaCy returns for "Dogs bark. Cats meow.").
 func fakeScript(t *testing.T, mode string) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -63,14 +64,35 @@ class H(BaseHTTPRequestHandler):
         if self.path != "/parse":
             self.send_response(404); self.end_headers(); return
         s = req.get("sentence", "")
+        if MODE == 'parse-forest':
+            # Two sentences -> two trees: roots at 1 and 4, one edge per
+            # non-root token (n-2 = 4), exactly what en_core_web_sm returns.
+            toks = [
+                {"i":0,"text":"Dogs","lemma":"dog","pos":"NOUN","tag":"NNS","dep":"compound","head":1,"isRoot":False,"morph":""},
+                {"i":1,"text":"bark","lemma":"bark","pos":"VERB","tag":"VBP","dep":"ROOT","head":1,"isRoot":True,"morph":""},
+                {"i":2,"text":".","lemma":".","pos":"PUNCT","tag":".","dep":"punct","head":1,"isRoot":False,"morph":""},
+                {"i":3,"text":"Cats","lemma":"cat","pos":"NOUN","tag":"NNS","dep":"nsubj","head":4,"isRoot":False,"morph":""},
+                {"i":4,"text":"meow","lemma":"meow","pos":"VERB","tag":"VBP","dep":"ROOT","head":4,"isRoot":True,"morph":""},
+                {"i":5,"text":".","lemma":".","pos":"PUNCT","tag":".","dep":"punct","head":4,"isRoot":False,"morph":""},
+            ]
+            deps = [{"from":1,"to":0,"label":"compound"},{"from":1,"to":2,"label":"punct"},
+                    {"from":4,"to":3,"label":"nsubj"},{"from":4,"to":5,"label":"punct"}]
+            body = json.dumps({"tokens":toks,"dependencies":deps}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.send_header("Content-Length",str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         # Normal: two tokens, "cat" as the single root with a det dependent;
-        # parse-bad: two roots, which must be rejected as inconsistent.
+        # parse-bad: the root claims a head elsewhere, which must be rejected
+        # as inconsistent (two roots alone would be a valid forest).
         bad = MODE == 'parse-bad'
         toks = [
-            {"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":bad,"morph":""},
-            {"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":True,"morph":""},
+            {"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":False,"morph":""},
+            {"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":0 if bad else 1,"isRoot":True,"morph":""},
         ]
-        deps = [] if bad else [{"from":1,"to":0,"label":"det"}]
+        deps = [{"from":1,"to":0,"label":"det"}]
         body = json.dumps({"tokens":toks,"dependencies":deps}).encode()
         self.send_response(200)
         self.send_header("Content-Type","application/json")
@@ -305,10 +327,11 @@ func TestManagerParse(t *testing.T) {
 	}
 }
 
-// An inconsistent response (two roots, dependency count mismatch) must be
-// rejected: the frontend indexes tokens by these invariants when drawing, and
-// any violation would produce broken or out-of-range graphs. This validation is
-// the whole contract between the two processes.
+// An inconsistent response (a root whose head points at another token, a
+// dependency count mismatch, ...) must be rejected: the frontend indexes tokens
+// by these invariants when drawing, and any violation would produce broken or
+// out-of-range graphs. This validation is the whole contract between the two
+// processes.
 func TestManagerParseRejectsInconsistentResponse(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("posix only")
@@ -329,6 +352,38 @@ func TestManagerParseRejectsInconsistentResponse(t *testing.T) {
 	// unlike the failed-request path that marks it crashed for relaunch.
 	if !m.Available() {
 		t.Error("service must still be available after a malformed response")
+	}
+}
+
+// A two-sentence input is a forest: spaCy emits one ROOT per sentence and one
+// edge per non-root token. The built-in path used to reject that as "expected
+// exactly one root", although the contract never limits the input to one
+// sentence — this is the regression test for the builtin side.
+func TestManagerParseAcceptsForest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix only")
+	}
+	m := NewManager(python3Path(t), fakeScript(t, "parse-forest"), nil)
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer m.Stop()
+
+	res, err := m.Parse(context.Background(), "Dogs bark. Cats meow.")
+	if err != nil {
+		t.Fatalf("two-sentence parse must validate: %v", err)
+	}
+	if len(res.Tokens) != 6 || len(res.Dependencies) != 4 {
+		t.Fatalf("tokens/dependencies = %d/%d, want 6/4", len(res.Tokens), len(res.Dependencies))
+	}
+	roots := map[int]bool{}
+	for _, tok := range res.Tokens {
+		if tok.IsRoot {
+			roots[tok.I] = true
+		}
+	}
+	if len(roots) != 2 || !roots[1] || !roots[4] {
+		t.Errorf("roots = %v, want {1 4}", roots)
 	}
 }
 

@@ -1599,7 +1599,7 @@ components:
           type: string
           minLength: 1
           maxLength: 500
-          description: One English sentence (counted in characters; leading/trailing whitespace is trimmed)
+          description: English text of one or more sentences (counted in characters; leading/trailing whitespace is trimmed). Multiple sentences produce a dependency forest — one root per sentence, and dependencies exclude root edges.
 
     GrammarToken:
       type: object

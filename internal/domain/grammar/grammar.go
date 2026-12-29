@@ -75,7 +75,10 @@ type Dependency struct {
 	Label string `json:"label"`
 }
 
-// ParseResult is the parse of a single sentence.
+// ParseResult is the parse of one input, which may contain multiple
+// sentences: spaCy yields a dependency forest in that case (one ROOT per
+// sentence, and len(Dependencies) == len(Tokens) - rootCount because root
+// edges are not emitted).
 type ParseResult struct {
 	Tokens       []Token      `json:"tokens"`
 	Dependencies []Dependency `json:"dependencies"`

@@ -63,6 +63,19 @@ func (u *stubUpstream) start(t *testing.T) *httptest.Server {
 // twoTokenParse is a contract-conforming parse of "A cat": one root, one edge.
 const twoTokenParse = `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`
 
+// twoTreeForest is a contract-conforming parse of "Dogs bark. Cats meow.": the
+// exact shape en_core_web_sm returns (verified against the model). Two
+// sentences make two trees, so two roots and n-2 = 4 edges, none crossing from
+// one tree into the other.
+const twoTreeForest = `{"tokens":[` +
+	`{"i":0,"text":"Dogs","lemma":"dog","pos":"NOUN","tag":"NNS","dep":"compound","head":1,"isRoot":false,"morph":"Number=Plur"},` +
+	`{"i":1,"text":"bark","lemma":"bark","pos":"VERB","tag":"VBP","dep":"ROOT","head":1,"isRoot":true,"morph":""},` +
+	`{"i":2,"text":".","lemma":".","pos":"PUNCT","tag":".","dep":"punct","head":1,"isRoot":false,"morph":""},` +
+	`{"i":3,"text":"Cats","lemma":"cat","pos":"NOUN","tag":"NNS","dep":"nsubj","head":4,"isRoot":false,"morph":"Number=Plur"},` +
+	`{"i":4,"text":"meow","lemma":"meow","pos":"VERB","tag":"VBP","dep":"ROOT","head":4,"isRoot":true,"morph":""},` +
+	`{"i":5,"text":".","lemma":".","pos":"PUNCT","tag":".","dep":"punct","head":4,"isRoot":false,"morph":""}],` +
+	`"dependencies":[{"from":1,"to":0,"label":"compound"},{"from":1,"to":2,"label":"punct"},{"from":4,"to":3,"label":"nsubj"},{"from":4,"to":5,"label":"punct"}]}`
+
 func TestParseRemotePostsToParseWithSentence(t *testing.T) {
 	up := &stubUpstream{reply: twoTokenParse}
 	srv := up.start(t)
@@ -249,17 +262,26 @@ func TestParseRemoteNonJSONBody(t *testing.T) {
 
 // Every invariant the subprocess path enforces is enforced here too, through
 // the same function: a service that returns a graph the frontend cannot draw
-// must be rejected, not passed on.
+// must be rejected, not passed on. Two roots on their own are NOT a violation
+// (see TestParseRemoteAcceptsForest): each case here breaks something else.
 func TestParseRemoteRejectsInconsistentResponse(t *testing.T) {
 	cases := map[string]string{
-		"no tokens":      `{"tokens":[],"dependencies":[]}`,
-		"two roots":      `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":true,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
-		"no root":        `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":false,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
-		"head out of":    `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":5,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
-		"i mismatch":     `{"tokens":[{"i":1,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
-		"edge count":     `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[]}`,
-		"edge to self":   `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":0,"to":0,"label":"det"}]}`,
-		"label disagree": `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"amod"}]}`,
+		"no tokens": `{"tokens":[],"dependencies":[]}`,
+		"no root":   `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":false,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
+		// Two roots but still one edge: the second "root" keeps its det edge, so
+		// the edge count (n-2 = 0) does not match, and the edge also points the
+		// root's head at another token.
+		"two roots one edge": `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":true,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
+		"head out of":        `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":5,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
+		"i mismatch":         `{"tokens":[{"i":1,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
+		"edge count":         `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[]}`,
+		"edge to self":       `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":0,"to":0,"label":"det"}]}`,
+		"label disagree":     `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"amod"}]}`,
+		// Edge count is right (n-1) but the edge comes from the wrong token: the
+		// diagram would attach "A" to a token the parse does not name as its head.
+		"edge from disagrees": `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":1,"isRoot":true,"morph":""}],"dependencies":[{"from":0,"to":1,"label":"det"}]}`,
+		// Root whose head points at another token: a cycle in the making.
+		"root head not self": `{"tokens":[{"i":0,"text":"A","lemma":"a","pos":"DET","tag":"DT","dep":"det","head":1,"isRoot":false,"morph":""},{"i":1,"text":"cat","lemma":"cat","pos":"NOUN","tag":"NN","dep":"ROOT","head":0,"isRoot":true,"morph":""}],"dependencies":[{"from":1,"to":0,"label":"det"}]}`,
 	}
 	for name, body := range cases {
 		up := &stubUpstream{status: http.StatusOK, reply: body}
@@ -276,6 +298,38 @@ func TestParseRemoteRejectsInconsistentResponse(t *testing.T) {
 	}
 }
 
+// The forest that spaCy really returns for a two-sentence input must be
+// accepted and passed through intact: the contract limits characters, not
+// sentence count, and the frontend draws one tree per root. Before the fix this
+// was rejected as "expected exactly one root".
+func TestParseRemoteAcceptsForest(t *testing.T) {
+	up := &stubUpstream{status: http.StatusOK, reply: twoTreeForest}
+	srv := up.start(t)
+	res, err := NewRemoteManager().ParseRemote(context.Background(), srv.URL, "Dogs bark. Cats meow.")
+	if err != nil {
+		t.Fatalf("two-sentence parse must validate: %v", err)
+	}
+	if len(res.Tokens) != 6 || len(res.Dependencies) != 4 {
+		t.Fatalf("tokens/dependencies = %d/%d, want 6/4", len(res.Tokens), len(res.Dependencies))
+	}
+	roots := map[int]bool{}
+	for _, tok := range res.Tokens {
+		if tok.IsRoot {
+			roots[tok.I] = true
+		}
+	}
+	if len(roots) != 2 || !roots[1] || !roots[4] {
+		t.Errorf("roots = %v, want {1 4}", roots)
+	}
+	// Each tree's edges stay within that tree: tree 1 is tokens 0-2 under root
+	// 1, tree 2 is tokens 3-5 under root 4.
+	for _, d := range res.Dependencies {
+		if (d.From <= 2) != (d.To <= 2) {
+			t.Errorf("edge %d->%d crosses between the two trees", d.From, d.To)
+		}
+	}
+}
+
 // The subprocess path and the remote path must reject the same bodies: both go
 // through validateParseResult. This pins the sharing — a second copy of the
 // invariants would drift.
@@ -287,10 +341,99 @@ func TestValidateParseResultSharedByBothPaths(t *testing.T) {
 	if err := validateParseResult(&res); err != nil {
 		t.Fatalf("conforming parse must validate: %v", err)
 	}
-	res.Tokens[0].IsRoot = true // two roots now
+	// Dropping the edge makes the count disagree with the (still single) root.
+	res.Dependencies = nil
 	if err := validateParseResult(&res); err == nil {
-		t.Fatal("two roots must fail validation")
+		t.Fatal("a missing edge must fail validation")
 	}
+}
+
+// validateParseResult is spelled out case by case on a decoded result, so each
+// invariant is shown to fail on its own and to pass when satisfied. The forest
+// case is the regression: the edge budget is n-roots, not n-1.
+func TestValidateParseResultInvariants(t *testing.T) {
+	forest := func(mutate func(*grammar.ParseResult)) string {
+		t.Helper()
+		var res grammar.ParseResult
+		if err := json.Unmarshal([]byte(twoTreeForest), &res); err != nil {
+			t.Fatal(err)
+		}
+		mutate(&res)
+		return mustJSON(t, &res)
+	}
+	// dropEdge removes edge k, leaving its token without an incoming edge.
+	dropEdge := func(k int) func(*grammar.ParseResult) {
+		return func(r *grammar.ParseResult) { r.Dependencies = append(r.Dependencies[:k], r.Dependencies[k+1:]...) }
+	}
+
+	cases := map[string]struct {
+		body  string
+		valid bool
+		want  string // substring of the error when invalid
+	}{
+		"forest, 2 roots n-2 edges": {twoTreeForest, true, ""},
+		"single tree, 1 root n-1":   {twoTokenParse, true, ""},
+		// Zero roots with the matching edge count (n-0 = 6) is still invalid:
+		// a forest needs at least one tree.
+		"no root, edge count matches": {forest(func(r *grammar.ParseResult) {
+			for i := range r.Tokens {
+				r.Tokens[i].IsRoot = false
+			}
+			r.Dependencies = append(r.Dependencies, grammar.Dependency{From: 0, To: 1, Label: "ROOT"})
+		}), false, "no root"},
+		// Two roots but only n-3 edges: one token is left dangling.
+		"forest with a missing edge": {forest(dropEdge(0)), false, "expected 4 dependencies"},
+		// One root (the second demoted) but n-2 edges: token 3 is then edgeless.
+		"one root, forest edge count": {forest(func(r *grammar.ParseResult) {
+			r.Tokens[4].IsRoot = false
+		}), false, "expected 5 dependencies"},
+		// Edge count is right, but two edges end at the same token and token 5
+		// has none: the count alone cannot see this, the per-token check can.
+		"duplicate edge, count matches": {forest(func(r *grammar.ParseResult) {
+			r.Dependencies[3] = grammar.Dependency{From: 1, To: 0, Label: "compound"}
+		}), false, "two incoming"},
+		"root head not self": {forest(func(r *grammar.ParseResult) {
+			r.Tokens[4].Head = 3
+		}), false, "root 4 has head 3"},
+		"edge from disagrees with head": {forest(func(r *grammar.ParseResult) {
+			r.Dependencies[0].From = 4
+		}), false, "disagrees with token head"},
+		"label disagrees with dep": {forest(func(r *grammar.ParseResult) {
+			r.Dependencies[2].Label = "obj"
+		}), false, "disagrees with token dep"},
+		"edge out of range": {forest(func(r *grammar.ParseResult) {
+			r.Dependencies[2].To = 9
+		}), false, "out of range"},
+		"i mismatch": {forest(func(r *grammar.ParseResult) {
+			r.Tokens[3].I = 7
+		}), false, "inconsistent i/head"},
+		"empty tokens": {`{"tokens":[],"dependencies":[]}`, false, "empty tokens"},
+	}
+	for name, tc := range cases {
+		var res grammar.ParseResult
+		if err := json.Unmarshal([]byte(tc.body), &res); err != nil {
+			t.Errorf("%s: fixture is not JSON: %v", name, err)
+			continue
+		}
+		err := validateParseResult(&res)
+		switch {
+		case tc.valid && err != nil:
+			t.Errorf("%s: conforming parse must validate, got %v", name, err)
+		case !tc.valid && err == nil:
+			t.Errorf("%s: must fail validation (want %q)", name, tc.want)
+		case !tc.valid && !strings.Contains(err.Error(), tc.want):
+			t.Errorf("%s: error = %q, want it to contain %q", name, err, tc.want)
+		}
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 // A base URL that http.NewRequestWithContext cannot parse is reported as

@@ -441,20 +441,40 @@ func validateParseResult(out *grammar.ParseResult) error {
 		}
 		if t.IsRoot {
 			roots++
+			// A root governs itself; a root pointing elsewhere would leave a cycle
+			// or a token with no top, which the diagram cannot draw.
+			if t.Head != t.I {
+				return fmt.Errorf("parse: root %d has head %d, want itself", t.I, t.Head)
+			}
 		}
 	}
-	if roots != 1 {
-		return fmt.Errorf("parse: expected exactly one root, got %d", roots)
+	if roots == 0 {
+		return errors.New("parse: no root token")
 	}
-	if len(out.Dependencies) != n-1 {
-		return fmt.Errorf("parse: expected %d dependencies, got %d", n-1, len(out.Dependencies))
+	if want := n - roots; len(out.Dependencies) != want {
+		return fmt.Errorf("parse: expected %d dependencies for %d tokens and %d roots, got %d", want, n, roots, len(out.Dependencies))
 	}
+	// Each non-root token contributes exactly one edge, and that edge must agree
+	// with the token: same head and same label. A per-token seen flag catches
+	// duplicates, which the edge count alone would let through: two edges into
+	// one token and none into another still adds up to n-roots. An edge into a
+	// root is caught by the head check, since d.From == d.To is already rejected
+	// and a root's head is itself.
+	seen := make([]bool, n)
 	for _, d := range out.Dependencies {
 		if d.From < 0 || d.From >= n || d.To < 0 || d.To >= n || d.From == d.To {
 			return fmt.Errorf("parse: dependency %d->%d out of range", d.From, d.To)
 		}
-		if out.Tokens[d.To].Dep != d.Label {
-			return fmt.Errorf("parse: dependency label %q disagrees with token dep %q", d.Label, out.Tokens[d.To].Dep)
+		if seen[d.To] {
+			return fmt.Errorf("parse: token %d has two incoming dependency edges", d.To)
+		}
+		seen[d.To] = true
+		t := &out.Tokens[d.To]
+		if t.Dep != d.Label {
+			return fmt.Errorf("parse: dependency label %q disagrees with token dep %q", d.Label, t.Dep)
+		}
+		if t.Head != d.From {
+			return fmt.Errorf("parse: dependency %d->%d disagrees with token head %d", d.From, d.To, t.Head)
 		}
 	}
 	return nil
