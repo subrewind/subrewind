@@ -49,6 +49,13 @@ var tokenPolicyForTests = identity.TokenPolicy{TTL: time.Hour, RenewAfter: 30 * 
 // parallel, so a package-level override is safe.
 var tokenPolicyOverride *identity.TokenPolicy
 
+// authDisabledOverride lets a test build the server the way SUBREWIND_AUTH=off
+// does in production: the built-in admin is seeded and every request runs as
+// that user (see auth_disabled_test.go). False, the default, keeps the token
+// flow on so the existing auth tests are unaffected. Same package-level override
+// pattern and same "tests never run in parallel" condition as above.
+var authDisabledOverride bool
+
 // newTestServerWithClock is newTestServer with an injected clock, for time-dependent
 // logic.
 func newTestServerWithClock(t *testing.T, clock domain.Clock) (*Server, *application.App) {
@@ -118,7 +125,15 @@ func newTestServerWithDBAndCORS(t *testing.T, clock domain.Clock, corsOrigins []
 		policy = *tokenPolicyOverride
 	}
 	app := application.NewApp(repos, nil, nil, infsub.NewParser(), infsub.NewDetector(), hasher, issuer, clock, policy, 4)
-	authn := NewAuthenticator(app, "false", nil)
+	var ownerID int64
+	if authDisabledOverride {
+		admin, err := app.Users.EnsureAdmin(context.Background())
+		if err != nil {
+			t.Fatalf("seed built-in admin: %v", err)
+		}
+		ownerID = admin.ID
+	}
+	authn := NewAuthenticator(app, "false", nil, ownerID)
 	server := NewServer(app, authn, corsOrigins)
 	server.SetExtensionPath(extensionPathOverride)
 	mux := chi.NewRouter()

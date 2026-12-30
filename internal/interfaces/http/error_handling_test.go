@@ -672,7 +672,7 @@ func TestAccessLogRedactsCredentialsInBodies(t *testing.T) {
 // leftmost one would log whatever the client put in the header.
 func TestAccessLogClientIPIgnoresForgedXForwardedFor(t *testing.T) {
 	logger, buf := captureLogger()
-	s := &Server{logger: logger, auth: NewAuthenticator(nil, "auto", []string{"10.0.0.0/8"})}
+	s := &Server{logger: logger, auth: NewAuthenticator(nil, "auto", []string{"10.0.0.0/8"}, 0)}
 	h := s.logRequests(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))

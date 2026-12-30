@@ -204,7 +204,20 @@ func runServe() error {
 	app.Scheduler.Start()
 	defer app.Scheduler.Stop()
 
-	authn := httpx.NewAuthenticator(app, cfg.CookieSecure, cfg.TrustedProxies)
+	// With auth off every request runs as the built-in admin, so the row has to
+	// exist before the first request arrives. With auth on nothing is seeded:
+	// POST /users creating the first account is contract behavior and a
+	// pre-existing row would turn it into a 409.
+	var adminID int64
+	if !cfg.AuthEnabled {
+		admin, err := app.Users.EnsureAdmin(context.Background())
+		if err != nil {
+			return err
+		}
+		adminID = admin.ID
+		logger.Info("built-in admin ready", "id", admin.ID, "username", admin.Username)
+	}
+	authn := httpx.NewAuthenticator(app, cfg.CookieSecure, cfg.TrustedProxies, adminID)
 	server := httpx.NewServer(app, authn, cfg.CORSOrigins)
 	server.SetLogger(logger)
 	// The extension package is optional: a missing file only means
@@ -242,7 +255,11 @@ func runServe() error {
 		close(shutdownDone)
 	}()
 
-	logger.Info("subrewind listening", "addr", cfg.Addr, "dataDir", cfg.DataDir)
+	authState := "off"
+	if cfg.AuthEnabled {
+		authState = "on"
+	}
+	logger.Info("subrewind listening", "addr", cfg.Addr, "dataDir", cfg.DataDir, "auth", authState)
 	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 		return err
 	}

@@ -26,6 +26,11 @@ type Authenticator struct {
 	cookieSecure   string
 	trustedProxies []*net.IPNet
 	logger         *slog.Logger
+	// ownerID is the built-in admin every request is attributed to when auth is
+	// off. 0 means auth is on and the token flow below runs unchanged. User IDs
+	// start at 1, so 0 can never be a real owner — the same sentinel
+	// currentOwner returns for an unauthenticated request.
+	ownerID int64
 
 	// beforeRenewHook exists only for tests and is always nil in production (one
 	// nil check of overhead). Its reason for existing: "a logout-everywhere runs
@@ -45,9 +50,10 @@ type Authenticator struct {
 }
 
 // NewAuthenticator takes cookieSecure as auto/true/false and trustedProxies as a
-// CIDR list; invalid CIDRs are silently ignored.
-func NewAuthenticator(app *application.App, cookieSecure string, trustedProxies []string) *Authenticator {
-	a := &Authenticator{app: app, cookieSecure: cookieSecure}
+// CIDR list (invalid CIDRs are silently ignored), and ownerID: 0 turns the
+// token flow on, a non-zero ID is the built-in admin every request runs as.
+func NewAuthenticator(app *application.App, cookieSecure string, trustedProxies []string, ownerID int64) *Authenticator {
+	a := &Authenticator{app: app, cookieSecure: cookieSecure, ownerID: ownerID}
 	for _, cidr := range trustedProxies {
 		if _, ipnet, err := net.ParseCIDR(cidr); err == nil {
 			a.trustedProxies = append(a.trustedProxies, ipnet)
@@ -76,12 +82,14 @@ func (a *Authenticator) reject(w http.ResponseWriter, r *http.Request, err error
 
 // Public returns optional-auth middleware: requests without a token pass with
 // owner=0, requests with one resolve the owner. Used by endpoints such as
-// system-info whose owner-scoped fields degrade based on authentication.
+// system-info whose owner-scoped fields degrade based on authentication. With
+// auth off it is equivalent to Required: both inject the built-in admin.
 func (a *Authenticator) Public() func(http.Handler) http.Handler {
 	return a.middleware(true)
 }
 
-// Required returns mandatory-auth middleware: a missing token is a 401.
+// Required returns mandatory-auth middleware: a missing token is a 401. With
+// auth off it is equivalent to Public: both inject the built-in admin.
 func (a *Authenticator) Required() func(http.Handler) http.Handler {
 	return a.middleware(false)
 }
@@ -90,6 +98,17 @@ func (a *Authenticator) Required() func(http.Handler) http.Handler {
 func (a *Authenticator) middleware(public bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Auth off: every request runs as the built-in admin, no matter
+			// what token or cookie it carries. The pass-through sits before
+			// token parsing on purpose: a browser still holding an expired
+			// sr_token cookie or a stale Bearer must not be locked out by it.
+			// CSRF, token verification, renewal and cookie writes are all
+			// skipped. The cookie is deliberately left in place: clearing it
+			// is the logout endpoint's job, not a side effect of a pass-through.
+			if a.ownerID != 0 {
+				next.ServeHTTP(w, r.WithContext(withOwner(r.Context(), a.ownerID)))
+				return
+			}
 			var token string
 			var viaCookie bool
 			if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
