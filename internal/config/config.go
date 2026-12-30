@@ -86,6 +86,16 @@ type Config struct {
 	// The download is an optional capability: a missing file is not a startup
 	// error, the endpoint simply answers 404.
 	ExtensionPath string
+	// WebDir is the directory holding the built web client (SUBREWIND_WEB_DIR;
+	// empty = static hosting off, the dev default where the client runs under
+	// Vite). It is a runtime directory rather than go:embed on purpose: the web
+	// client is built by its own repository against this one's contract, so the
+	// artifact must not have to exist for the server to compile — dev (go run)
+	// never needs a web build. The container image sets it. Unlike the extension
+	// package, a configured but unusable directory is a startup error (cmd
+	// validates it): a typo here would leave an image that serves API only while
+	// looking deployed.
+	WebDir string
 }
 
 // Load reads the configuration from the environment. A variable set to the
@@ -208,6 +218,10 @@ func Load() (*Config, error) {
 	// above). Like every other variable, an empty value counts as unset and
 	// takes the default.
 	c.ExtensionPath = getenv("SUBREWIND_EXTENSION_PATH", filepath.Join(c.DataDir, "extension", "subrewind-extension.zip"))
+	// Read straight from the environment rather than through getenv: there is
+	// no default, and the empty string (unset) is the "off" value itself. The
+	// directory is not checked here — Load does no IO; cmd validates it.
+	c.WebDir = os.Getenv("SUBREWIND_WEB_DIR")
 	return c, nil
 }
 

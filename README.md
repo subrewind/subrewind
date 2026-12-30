@@ -17,6 +17,8 @@ subrewind 服务端（Go，本仓库）──── 子进程 ────> 语�
 SQLite 数据目录（db / secrets / tts-cache / streams / logs）
 ```
 
+两种运行形态：**裸机**（`deploy.sh`，见下）与**容器镜像**（工作区根 `build/` 目录的 Dockerfile 把服务端、网页端产物与语言服务打成一个镜像，`build/release.sh` 构建并推 Gitea；说明见 `build/README.md`）。镜像设了 `SUBREWIND_WEB_DIR`，服务端自己托管网页端，浏览器打开服务端地址即是页面。
+
 ## 快速开始
 
 前置：Go、Node ≥ 24、Python 3.11；`ffmpeg` 与 `ffprobe`（扫描探测、内嵌字幕抽取与 HLS 窗口会话需要；原文件直出档不需要，缺失时这三项分别降级）。
@@ -47,6 +49,7 @@ npm run dev
 | `SUBREWIND_ADDR` | `127.0.0.1:28744` | HTTP 监听地址 |
 | `SUBREWIND_DATA_DIR` | `./data` | 数据目录（db / secrets / tts-cache / streams / logs） |
 | `SUBREWIND_EXTENSION_PATH` | `<数据目录>/extension/subrewind-extension.zip` | 浏览器扩展包（zip）路径，供 `GET /api/v1/extension/download` 下载（免鉴权）；文件缺失不算启动错误，端点回 404。换包后 ETag 按内容重算，无需重启 |
+| `SUBREWIND_WEB_DIR` | 未设 | 网页端构建产物目录（`vite build` 的 `dist/`）；设了服务端就从 `/` 托管网页端（深链 `/settings`、`/player/:id` 等回 `index.html`，`/assets/*` 带 hash 长缓存，响应带 CSP / nosniff 等安全头），未设 = 不托管、只提供 API（开发默认，网页端走 Vite dev）。目录不存在或没有 `index.html` **启动报错**（与扩展包不同：配错了却看起来在运行更糟）。容器镜像把它设成 `/app/web` |
 | `SUBREWIND_LOG_LEVEL` | `info` | debug / info / warn / error（大小写不敏感）；其它值启动报错，不静默回退。访问日志是 Info：每个业务请求一行（媒体数据接口除外），含请求 / 响应头与正文（凭据头与上游 URL 中的凭据脱敏，正文各截断在 64 KiB），所以 `warn` 以上会整份丢失访问记录；5xx 与 panic 的错误日志另记（含原因，凭 `requestId` 与访问日志关联） |
 | `SUBREWIND_LOG_FILE` | 未设 | 未设写 stdout（文本）；设了只取它的**目录**，自身的文件名被忽略，按天写 JSON 到 `<目录>/subrewind-<YYYY-MM-DD>.log`（配成 `logs/app.log`、`logs/subrewind.log` 还是以分隔符结尾的 `logs/`，写出来的都是该目录下的 `subrewind-<日期>.log`），跨天在首次写入时切换，保留 7 天（今天 + 前 6 天，超期文件在启动时与跨天切换时清理），不按大小轮转。文件权限 `0600`——日志含请求与响应正文 |
 | `SUBREWIND_AUTH` | `off` | 鉴权开关：on / off（大小写不敏感）。默认关闭鉴权，所有请求以内置 admin 为 owner；拼错启动报错 |

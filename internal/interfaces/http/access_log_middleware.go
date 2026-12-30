@@ -82,11 +82,12 @@ func (s *Server) LogRequests(next http.Handler) http.Handler { return s.logReque
 // together.
 //
 // Media data endpoints (the original file stream, the HLS session files, the
-// extension package) are not logged at all and are not wrapped: an HLS player
-// fetches a segment every few seconds, so their volume would bury the business
-// calls, and their bodies are video. The speech endpoint is a business call
-// whose body is audio — it is logged, without the body. A failure inside any of
-// them still reaches writeError / recoverPanics.
+// extension package, the web client's hashed static assets) are not logged at
+// all and are not wrapped: an HLS player fetches a segment every few seconds
+// and a page load dozens of chunks, so their volume would bury the business
+// calls, and their bodies are video / binary. The speech endpoint is a business
+// call whose body is audio — it is logged, without the body. A failure inside
+// any of them still reaches writeError / recoverPanics.
 //
 // The line is written from a defer, so a request whose handler gave up on the
 // connection (http.ErrAbortHandler, re-panicked by recoverPanics) is still
@@ -151,12 +152,18 @@ func (s *Server) logAccess(r *http.Request, rec *statusRecorder, id string, reqB
 }
 
 // isMediaPath reports whether p addresses media data rather than a business
-// operation: the original file stream, the three HLS session files, and the
+// operation: the original file stream, the three HLS session files, the
 // extension package (a zip, like the others a binary body no log line can
-// describe). POST /videos/{id}/play is a business call — it issues a ticket
-// and answers JSON — and stays in the log.
+// describe) and the web client's hashed static assets (one page load fetches
+// dozens; their volume would bury the business calls, and a file server's
+// failures are not diagnosable from a log line anyway). POST /videos/{id}/play
+// is a business call — it issues a ticket and answers JSON — and stays in the
+// log, as does the page document itself (one line per navigation).
 func isMediaPath(p string) bool {
 	if p == "/api/v1/extension/download" {
+		return true
+	}
+	if strings.HasPrefix(p, "/assets/") {
 		return true
 	}
 	if !strings.HasPrefix(p, "/api/v1/videos/") {

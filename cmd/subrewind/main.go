@@ -223,6 +223,15 @@ func runServe() error {
 	// The extension package is optional: a missing file only means
 	// GET /extension/download answers 404, never a startup failure.
 	server.SetExtensionPath(cfg.ExtensionPath)
+	// Static hosting of the web client is opt-in (the container image sets it;
+	// dev serves the client under Vite). Unlike the extension package, a
+	// configured but unusable directory fails startup: the deployment would
+	// otherwise look up while serving the API only.
+	if cfg.WebDir != "" {
+		if err := server.SetWebDir(cfg.WebDir); err != nil {
+			return err
+		}
+	}
 
 	mux := chi.NewRouter()
 	server.Register(mux)

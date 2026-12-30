@@ -25,6 +25,13 @@ type Server struct {
 	// wiring time with SetExtensionPath; the package is optional, so a missing
 	// one never prevents startup.
 	extensionPath string
+	// webDir is the built web client's directory served at / (SUBREWIND_WEB_DIR
+	// via SetWebDir); empty = hosting off and the web routes answer 404, so dev
+	// under Vite and API-only deployments are unaffected. webCSP is the
+	// Content-Security-Policy for index.html, with the inline script hashes
+	// computed once at SetWebDir.
+	webDir string
+	webCSP string
 	// logger records HTTP-layer events (500s, recovered panics, the access log);
 	// nil discards them, see errorLogger.
 	logger *slog.Logger
@@ -55,16 +62,17 @@ func (s *Server) SetExtensionPath(path string) {
 	s.extensionPath = path
 }
 
-// Register registers every route (all contract paths plus /api/docs).
+// Register registers every route (all contract paths plus /api/docs and the
+// web client's static routes).
 //
 // Register only orchestrates auth grouping and mounting. The route entries of
 // each domain live in the mountXxx functions of the corresponding handler files
 // (mountIdentity / mountLibrary / mountJobs / mountVideos / mountSubtitles /
 // mountCues / mountSearch / mountSettings / mountThemes / mountOnline /
-// mountGrammar / mountTTS / mountExtension); new routes are added there, not
-// here. Handlers that can fail are handlerFuncs mounted through s.wrap, which
-// answers a returned error via writeError; only handlers that never fail
-// (openapi.yaml, docs) are plain http.HandlerFuncs.
+// mountGrammar / mountTTS / mountExtension / mountWeb); new routes are added
+// there, not here. Handlers that can fail are handlerFuncs mounted through
+// s.wrap, which answers a returned error via writeError; only handlers that
+// never fail (openapi.yaml, docs) are plain http.HandlerFuncs.
 //
 // The three auth surfaces are separate chi subrouters:
 //   - root: fully anonymous (openapi.yaml, docs, the extension download);
@@ -111,6 +119,7 @@ func (s *Server) Register(r chi.Router) {
 		root.Get("/api/v1/openapi.yaml", s.handleOpenAPI)
 		root.Get("/api/docs", s.handleDocs)
 		s.mountExtension(root)
+		s.mountWeb(root)
 	})
 
 	r.Group(func(pub chi.Router) {
@@ -152,8 +161,10 @@ func pathID(r *http.Request, name string) int64 {
 // checks. They are enumerated from what Register actually registered via
 // chi.Walk — Register is the single source of truth and no second manual list is
 // kept here. Paths are returned contract-relative (the /api/v1 prefix is stripped
-// to align with openapi.yaml's servers.url); /api/docs is a rendered page, not in
-// the contract, and is skipped.
+// to align with openapi.yaml's servers.url). Only /api/v1 paths can be in the
+// contract, so everything else is skipped: /api/docs (a rendered page) and the
+// web client's static routes (a page and its files), none of which are API
+// endpoints.
 func (s *Server) Routes() []Route {
 	r := chi.NewRouter()
 	s.Register(r)
@@ -161,7 +172,7 @@ func (s *Server) Routes() []Route {
 	// Walk only returns an error when the callback itself returns a non-nil one,
 	// which never happens here.
 	if err := chi.Walk(r, func(method, routePath string, _ http.Handler, _ ...func(http.Handler) http.Handler) error {
-		if routePath == "/api/docs" {
+		if !strings.HasPrefix(routePath, "/api/v1") {
 			return nil
 		}
 		out = append(out, Route{Method: method, Path: strings.TrimPrefix(routePath, "/api/v1")})

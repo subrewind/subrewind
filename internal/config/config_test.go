@@ -32,6 +32,7 @@ var configEnvNames = []string{
 	"SUBREWIND_TOKEN_RENEW_AFTER",
 	"SUBREWIND_TOKEN_TTL",
 	"SUBREWIND_TRUSTED_PROXIES",
+	"SUBREWIND_WEB_DIR",
 }
 
 // cleanConfigEnv blanks every config environment variable so that a real
@@ -108,6 +109,38 @@ func TestExtensionPath(t *testing.T) {
 	}
 	if want := filepath.Join("/srv/subrewind", "extension", "subrewind-extension.zip"); c.ExtensionPath != want {
 		t.Errorf("EXTENSION_PATH=\"\" → %q, want the default %q", c.ExtensionPath, want)
+	}
+}
+
+// The web client directory: unset (the dev default) means static hosting is
+// off, a set value is taken verbatim. Whether the directory exists is not
+// Load's concern — it does no IO; cmd validates it so a bad path fails startup
+// instead of leaving a server that looks deployed but serves API only.
+func TestWebDir(t *testing.T) {
+	cleanConfigEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.WebDir != "" {
+		t.Errorf("WebDir default = %q, want empty (static hosting off)", c.WebDir)
+	}
+	t.Setenv("SUBREWIND_WEB_DIR", "/app/web")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.WebDir != "/app/web" {
+		t.Errorf("WebDir override = %q, want /app/web", c.WebDir)
+	}
+	// An empty value counts as unset: back to off.
+	t.Setenv("SUBREWIND_WEB_DIR", "")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.WebDir != "" {
+		t.Errorf("WEB_DIR=\"\" → %q, want empty", c.WebDir)
 	}
 }
 
