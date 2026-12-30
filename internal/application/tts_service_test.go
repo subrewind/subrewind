@@ -271,7 +271,9 @@ func TestTTSSpeakNotConfigured(t *testing.T) {
 func TestTTSSpeakUpstreamErrors(t *testing.T) {
 	ctx := context.Background()
 	// Upstream 404 (unknown voice) → UpstreamError with 404 and a body snippet.
-	srv, _, _ := fakeUpstream(t, 404, []byte(`{"detail":"voice 'nope' not found"}`))
+	// The body is the OpenAI error shape the upstream answers with; the snippet
+	// is kept verbatim, so the nesting must survive into Detail.
+	srv, _, _ := fakeUpstream(t, 404, []byte(`{"error":{"message":"voice 'nope' not found","type":"invalid_request_error","code":null}}`))
 	svc := NewTTSService(fakeSettings{ttsSettingsMap(srv.URL, 1024)}, nil, nil)
 	_, err := svc.Speak(ctx, 1, SpeakInput{Text: "hi"})
 	var ue *domaintts.UpstreamError
@@ -291,7 +293,7 @@ func TestTTSSpeakUpstreamErrors(t *testing.T) {
 
 	// Upstream 200 but JSON (not WAV) → still an upstream error; the error body
 	// must not be stored as audio.
-	srv2, _, _ := fakeUpstream(t, 200, []byte(`{"error":"oops"}`))
+	srv2, _, _ := fakeUpstream(t, 200, []byte(`{"error":{"message":"oops","type":"server_error","code":null}}`))
 	cache2 := newMemCache()
 	svc2 := NewTTSService(fakeSettings{ttsSettingsMap(srv2.URL, 1024)}, cache2, nil)
 	_, err = svc2.Speak(ctx, 1, SpeakInput{Text: "hi"})
