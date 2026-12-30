@@ -125,6 +125,11 @@ func newTestServerWithDBAndCORS(t *testing.T, clock domain.Clock, corsOrigins []
 		policy = *tokenPolicyOverride
 	}
 	app := application.NewApp(repos, nil, nil, infsub.NewParser(), infsub.NewDetector(), hasher, issuer, clock, policy, 4)
+	// The directory picker with no well-known locations: the picker endpoints
+	// work (empty roots, nothing browsable) without touching the machine's real
+	// ~/Movies or /Volumes. Tests that need a root call SetFsBrowse again with
+	// a temporary directory.
+	app.SetFsBrowse(nil)
 	var ownerID int64
 	if authDisabledOverride {
 		admin, err := app.Users.EnsureAdmin(context.Background())
@@ -279,6 +284,8 @@ func TestProtectedEndpointsRequireAuth(t *testing.T) {
 		{"DELETE", "/api/v1/tokens"},
 		{"GET", "/api/v1/search"},
 		{"GET", "/api/v1/media-directories"},
+		{"GET", "/api/v1/fs/roots"},
+		{"GET", "/api/v1/fs/browse?path=/"},
 		{"GET", "/api/v1/jobs"},
 		{"GET", "/api/v1/videos"},
 		{"GET", "/api/v1/videos/1/stream"},

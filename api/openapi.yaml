@@ -300,6 +300,59 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
 
+  /fs/roots:
+    get:
+      tags: [library]
+      summary: Starting points for the server-side directory picker
+      description: >-
+        Lists where the "Browse…" dialog of the add-directory page may start: the current user's
+        registered media directories (first, in their sort order) and then the well-known media
+        locations that exist on the server (`~/Movies`, `~/Media`, `~/media`, `~/Downloads`,
+        `/Volumes/*`). A location that is already registered appears once, as a registered entry.
+        The list may be empty — nothing exists yet and nothing is registered — which is not an
+        error: the user then types the path by hand.
+      responses:
+        '200':
+          description: The browsable starting points
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FsRootList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /fs/browse:
+    get:
+      tags: [library]
+      summary: List the sub-directories of a server-side directory (descend only)
+      description: >-
+        Browsing is confined to the union of the current user's registered media directories and the
+        well-known locations listed by `GET /fs/roots`: `path` must be one of those roots or lie below
+        one of them. There is no way to reach a parent, a sibling or anything outside; a path that
+        only looks inside (`..` climbing out) is rejected the same way (403). `path` is normalised
+        by the server with `filepath.Clean` before the check — this is a read, nothing is stored.
+        Path comparison is byte-wise and case-sensitive. Entries are directories only; hidden names
+        (leading `.`) and symbolic links are never listed, matching what a scan would skip.
+      parameters:
+        - name: path
+          in: query
+          required: true
+          description: Absolute path of the directory to list, as given by a previous `path` / `parentPath` or by `GET /fs/roots`
+          schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: The sub-directories
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FsBrowseResult' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/UnprocessableEntity' }
+        '504':
+          description: The directory did not answer in time (an unresponsive network volume). Error code `browse_timeout`
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
   /jobs:
     get:
       tags: [jobs]
@@ -1218,6 +1271,50 @@ components:
         enabled: { type: boolean }
         indexScope: { type: boolean }
         sortOrder: { type: integer }
+
+    FsRootKind:
+      type: string
+      enum: [movies, media, downloads, volume, registered]
+      description: >-
+        Where a starting point comes from. `registered` is one of the user's media directories; the
+        others are well-known locations probed on the server (`~/Movies` → movies, `~/Media` /
+        `~/media` → media, `~/Downloads` → downloads, `/Volumes/<name>` → volume).
+
+    FsRoot:
+      type: object
+      required: [path, kind, label, registered]
+      properties:
+        path: { type: string, description: Normalised absolute path on the server }
+        kind: { $ref: '#/components/schemas/FsRootKind' }
+        label: { type: string, description: 'Display name: the last path segment' }
+        registered: { type: boolean, description: A media directory with this path already exists for the user }
+
+    FsRootList:
+      type: object
+      required: [items]
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/FsRoot' } }
+
+    FsBrowseEntry:
+      type: object
+      required: [name, path, registered]
+      properties:
+        name: { type: string }
+        path: { type: string, description: Absolute path; pass it back as `path` to descend }
+        registered: { type: boolean, description: 'Already registered as a media directory (clients show an "added" mark)' }
+
+    FsBrowseResult:
+      type: object
+      required: [path, parentPath, entries]
+      properties:
+        path: { type: string, description: The normalised directory that was listed }
+        parentPath:
+          type: [string, 'null']
+          description: The parent directory, or `null` when `path` is itself a browsable root (the "go up" control is disabled then)
+        entries:
+          type: array
+          description: Sub-directories sorted by name; hidden and symbolic-link entries are absent
+          items: { $ref: '#/components/schemas/FsBrowseEntry' }
 
     JobType:
       type: string

@@ -117,6 +117,10 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		code, status = "unsupported_subtitle_format", http.StatusUnprocessableEntity
 	case errors.Is(err, application.ErrSubtitleParseFailed):
 		code, status = "subtitle_parse_failed", http.StatusUnprocessableEntity
+	// The directory picker's own deadline on a listing (a hung network volume);
+	// not an upstream, but the same "it did not answer" meaning as 504 below.
+	case errors.Is(err, application.ErrBrowseTimeout):
+		code, status = "browse_timeout", http.StatusGatewayTimeout
 	case errors.Is(err, errPayloadTooLarge):
 		code, status = "payload_too_large", http.StatusRequestEntityTooLarge
 	case errors.Is(err, domain.ErrNotFound):
@@ -177,6 +181,8 @@ func serverErrorMessage(code string) string {
 		return "tts service timed out"
 	case "tts_upstream_error":
 		return "tts service returned an error"
+	case "browse_timeout":
+		return "the directory did not answer in time"
 	}
 	return internalErrorMessage
 }

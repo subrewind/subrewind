@@ -62,6 +62,11 @@ type App struct {
 	// must answer accordingly rather than dereference them.
 	Capture *CaptureService
 	Online  *OnlineService
+	// Fs is the directory picker (browsable roots + one listing) for the
+	// add-directory page. Built only through SetFsBrowse, because the
+	// well-known locations to probe are a wiring decision; left nil the
+	// picker endpoints answer 422 unsupported.
+	Fs *FsBrowseService
 
 	// Repos aggregates repositories. The interfaces layer never touches it (it
 	// goes through the use-case fields above); the runner stages use it
@@ -115,6 +120,14 @@ func (a *App) SetGrammar(parser GrammarParser, remote RemoteGrammarParser) {
 // app.TTS stays nil and the speak endpoint returns 422 tts_not_configured.
 func (a *App) SetTTS(cache domaintts.Cache) {
 	a.TTS = NewTTSService(a.Settings, cache, a.logger)
+}
+
+// SetFsBrowse injects the directory picker; candidates are the well-known
+// locations probed on this server (cmd passes DefaultBrowseCandidates(), tests
+// their own temporary directories). Call during wiring; without it app.Fs stays
+// nil and the picker endpoints answer 422 unsupported.
+func (a *App) SetFsBrowse(candidates []library.BrowseCandidate) {
+	a.Fs = NewFsBrowseService(a.Repos.Dirs, candidates)
 }
 
 // SetPlayback wires the HLS window sessions: session root directory, the ffmpeg

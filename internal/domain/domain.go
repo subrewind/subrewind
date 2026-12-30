@@ -60,6 +60,20 @@ func invalidBecause(reason string) error { return specificInvalid{reason: reason
 // The status code and "code" stay validation_failed / 422.
 func InvalidBecause(reason string) error { return invalidBecause(reason) }
 
+// specificForbidden is to ErrForbidden what specificInvalid is to ErrInvalid:
+// a reason the client can act on ("outside the browsable roots", "permission
+// denied"), with errors.Is(err, ErrForbidden) still holding.
+type specificForbidden struct {
+	reason string
+}
+
+func (e specificForbidden) Error() string { return e.reason }
+func (specificForbidden) Unwrap() error   { return ErrForbidden }
+
+// ForbiddenBecause raises ErrForbidden with a specific message; the status code
+// and "code" stay forbidden / 403.
+func ForbiddenBecause(reason string) error { return specificForbidden{reason: reason} }
+
 // TxManager abstracts the application layer's transaction boundary;
 // infrastructure provides the implementation (see sqlite.TxManager).
 //
