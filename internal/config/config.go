@@ -24,6 +24,13 @@ type Config struct {
 	LogFile        string
 	CookieSecure   string // auto/true/false
 	TrustedProxies []string
+	// AuthEnabled is SUBREWIND_AUTH on/off, default off. When off the auth
+	// middleware injects the built-in admin as the owner of every request, so the
+	// server is usable the moment it starts: no account to create, no sign-in.
+	// The authentication code (JWT, CSRF, renewal, reset-password) stays in
+	// place but is never executed; switch it on with SUBREWIND_AUTH=on. The
+	// other auth variables keep their validation regardless of this switch.
+	AuthEnabled bool
 	// FFmpeg / FFprobe are the executables used to probe media files, extract
 	// embedded subtitle streams and run HLS window sessions
 	// (SUBREWIND_FFMPEG / SUBREWIND_FFPROBE, default "ffmpeg" / "ffprobe").
@@ -131,6 +138,17 @@ func Load() (*Config, error) {
 		c.HardwareAcceleration = h
 	default:
 		return nil, fmt.Errorf("SUBREWIND_HWACCEL: %q", h)
+	}
+	// Auth is off by default: a misspelling is a startup error, never a silent
+	// fallback to either state — "on" misread as "off" would leave the server
+	// wide open while the operator believes it is protected.
+	switch v := strings.ToLower(strings.TrimSpace(getenv("SUBREWIND_AUTH", "off"))); v {
+	case "off":
+		c.AuthEnabled = false
+	case "on":
+		c.AuthEnabled = true
+	default:
+		return nil, fmt.Errorf("SUBREWIND_AUTH: %q (want on or off)", v)
 	}
 	if v := os.Getenv("SUBREWIND_SCAN_CONCURRENCY"); v != "" {
 		n, err := strconv.Atoi(v)

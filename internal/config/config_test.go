@@ -13,6 +13,7 @@ import (
 // configEnvNames lists every environment variable Load() reads.
 var configEnvNames = []string{
 	"SUBREWIND_ADDR",
+	"SUBREWIND_AUTH",
 	"SUBREWIND_COOKIE_SECURE",
 	"SUBREWIND_CORS_ORIGINS",
 	"SUBREWIND_DATA_DIR",
@@ -417,6 +418,45 @@ func TestCookieSecureEnum(t *testing.T) {
 		}
 		if _, err := Load(); err == nil {
 			t.Errorf("COOKIE_SECURE=%s must be rejected", v)
+		}
+	}
+}
+
+// AUTH accepts only on / off, case and surrounding whitespace aside, and
+// defaults to off (an empty value counts as unset). Anything else is an error
+// naming the variable: "1" or "yes" read as "off" would leave the server
+// unauthenticated while the operator believes auth is on.
+func TestAuthEnum(t *testing.T) {
+	// Default: off.
+	cleanConfigEnv(t)
+	c, err := Load()
+	if err != nil || c.AuthEnabled {
+		t.Errorf("AUTH default: enabled=%v err=%v, want false", c.AuthEnabled, err)
+	}
+	for v, want := range map[string]bool{"on": true, "ON": true, " on ": true, "off": false, "Off": false} {
+		cleanConfigEnv(t)
+		t.Setenv("SUBREWIND_AUTH", v)
+		c, err := Load()
+		if err != nil || c.AuthEnabled != want {
+			t.Errorf("AUTH=%q: enabled=%v err=%v, want %v", v, c.AuthEnabled, err, want)
+		}
+	}
+	// Empty counts as unset and takes the default.
+	cleanConfigEnv(t)
+	t.Setenv("SUBREWIND_AUTH", "")
+	if c, err := Load(); err != nil || c.AuthEnabled {
+		t.Errorf("AUTH=\"\": enabled=%v err=%v, want the default false", c.AuthEnabled, err)
+	}
+	for _, v := range []string{"1", "yes", "true", "of"} {
+		cleanConfigEnv(t)
+		t.Setenv("SUBREWIND_AUTH", v)
+		_, err := Load()
+		if err == nil {
+			t.Errorf("AUTH=%q must be rejected", v)
+			continue
+		}
+		if !strings.Contains(err.Error(), "SUBREWIND_AUTH") {
+			t.Errorf("AUTH=%q: error should name the variable, got: %v", v, err)
 		}
 	}
 }
