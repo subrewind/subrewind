@@ -300,6 +300,20 @@ type SearchOutput struct {
 	LemmaDegraded bool
 }
 
+// queryTokens flattens a non-wildcard query's words into one token slice for a
+// single processor.Lemmatize call, together with the (segment, word) position
+// each token came from so the lemmas can be written back in place.
+func queryTokens(q *search.Query) (segIdx, wordIdx []int, tokens []language.Token) {
+	for i, seg := range q.Segments {
+		for j, w := range seg.Words {
+			segIdx = append(segIdx, i)
+			wordIdx = append(wordIdx, j)
+			tokens = append(tokens, language.Token{Text: w})
+		}
+	}
+	return segIdx, wordIdx, tokens
+}
+
 // Search runs one search and returns the page's hits plus the next-page cursor
 // (empty NextCursor when there is no next page).
 func (s *SearchService) Search(ctx domain.Context, owner domain.OwnerID, in SearchInput) (*SearchOutput, error) {
@@ -338,17 +352,28 @@ func (s *SearchService) Search(ctx domain.Context, owner domain.OwnerID, in Sear
 	// side stored lemmas), a non-wildcard exact query is only lowercased by
 	// foldQuery, and a wildcard query is normalized (case + accent fold) even in
 	// exact mode because the coarse filter runs on the normalized column.
+	//
+	// The lemma branch asks the processor for every query word in ONE batch:
+	// a Lemmatize call is a language-service round trip, and one call per word
+	// made the search latency grow with the query length.
 	if !q.HasWildcard {
 		if mode == search.ModeLemma {
-			for i, seg := range q.Segments {
-				for j, w := range seg.Words {
-					if ls := proc.Lemmatize([]language.Token{{Text: w}}); len(ls) > 0 && len(ls[0].Lemmas) > 0 {
-						seg.Words[j] = proc.Normalize(ls[0].Lemmas[0])
-					} else {
-						seg.Words[j] = proc.Normalize(w)
-					}
+			segIdx, wordIdx, tokens := queryTokens(q)
+			lemmas := proc.Lemmatize(tokens)
+			// Lemmatize answers one entry per input token (as-is on the degraded
+			// path); index by TokenIndex so order never matters.
+			preferred := make([]string, len(tokens))
+			for _, l := range lemmas {
+				if l.TokenIndex >= 0 && l.TokenIndex < len(tokens) && len(l.Lemmas) > 0 {
+					preferred[l.TokenIndex] = l.Lemmas[0]
 				}
-				q.Segments[i] = seg
+			}
+			for k, w := range tokens {
+				p := preferred[k]
+				if p == "" {
+					p = w.Text
+				}
+				q.Segments[segIdx[k]].Words[wordIdx[k]] = proc.Normalize(p)
 			}
 		} else {
 			for i, seg := range q.Segments {
