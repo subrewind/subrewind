@@ -56,6 +56,12 @@ type grammarSettings interface {
 //     the user believes the external service is in use while it is not.
 //   - language.url empty: exactly the behaviour before the setting existed
 //     (subprocess down → ErrLanguageServiceUnavailable, 503).
+//
+// The use case keeps no log of its own: a parse is one HTTP request, and the
+// access log already records what was sent and what came back (the sentence
+// included), the language service client records the exchange with the upstream
+// (which service answered, its status, how long it took), and writeError
+// records the cause of a failure. A record here could only repeat those three.
 type GrammarService struct {
 	parser GrammarParser
 	remote RemoteGrammarParser

@@ -364,3 +364,9 @@ type echoURLRemote struct{}
 func (echoURLRemote) ParseRemote(_ context.Context, baseURL, _ string) (*grammar.ParseResult, error) {
 	return &grammar.ParseResult{Tokens: []grammar.Token{{I: 0, Text: baseURL, Head: 0, IsRoot: true, Dep: "ROOT"}}}, nil
 }
+
+// The use case writes no log of its own: the access log records the request and
+// the response, the language service client records the exchange, and writeError
+// records the cause of a failure. A record here could only repeat those three,
+// so GrammarService has no logger to inject — which is what the absence of any
+// logging test in this file is about.

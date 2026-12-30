@@ -4,6 +4,7 @@ package application
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,13 +12,16 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/subrewind/subrewind/internal/domain"
 	"github.com/subrewind/subrewind/internal/domain/settings"
 	domaintts "github.com/subrewind/subrewind/internal/domain/tts"
+	"github.com/subrewind/subrewind/internal/logutil"
 )
 
 // TTSService is the speech synthesis use case: read TTS settings → check the
@@ -114,6 +118,15 @@ func cacheKey(voice string, text string, speed float64) string {
 //   - *domaintts.UpstreamError: upstream non-2xx, or 2xx with a non-WAV body
 //   - upstream timeout / connection failure: returned as-is (the interfaces layer
 //     maps it to 504)
+//
+// Every synthesis emits one Info record of the exchange with the user's TTS
+// service: the upstream URL (base URL + /v1/audio/speech, nothing from the
+// request), the status (0 when nothing answered), the elapsed time and the audio
+// size — or the error with its class. A cache hit emits a record too, marked
+// cached=true with no URL: the point of the line is to answer "did this speak
+// go upstream and how long did it take", and a hit is the answer "no". The text
+// is not logged: it is spoken content and can be long, and the cache key already
+// identifies it.
 func (s *TTSService) Speak(ctx domain.Context, owner domain.OwnerID, in SpeakInput) (*SpeakResult, error) {
 	text := strings.TrimSpace(in.Text)
 	if n := len([]rune(text)); n == 0 || n > domaintts.MaxTextChars {
@@ -158,6 +171,7 @@ func (s *TTSService) Speak(ctx domain.Context, owner domain.OwnerID, in SpeakInp
 			audio, rerr := io.ReadAll(io.LimitReader(f, domaintts.MaxAudioBytes+1))
 			_ = f.Close()
 			if rerr == nil && len(audio) <= domaintts.MaxAudioBytes && looksLikeWAV(audio) {
+				s.infoContext(ctx, "tts cache hit", "cached", true, "bytes", len(audio))
 				return &SpeakResult{Audio: audio, Cached: true}, nil
 			}
 			// Corrupt cache entry (truncated / not WAV): treat as a miss and let
@@ -193,40 +207,105 @@ func (s *TTSService) loadConfig(ctx domain.Context, owner domain.OwnerID) (ttsCo
 	}, nil
 }
 
-// synthesize calls upstream. Non-2xx becomes *UpstreamError (carrying the
-// upstream status and a body snippet); a 2xx with a non-WAV or oversized body
-// is an upstream error too — returning those as success would make browsers
-// play noise or an error page.
+// synthesize calls upstream and records the exchange at Info: the URL (base
+// URL + /v1/audio/speech), the status as answered (0 when nothing answered),
+// the elapsed time around the HTTP call, and the audio size or the error with
+// its class. Non-2xx becomes *UpstreamError (carrying the upstream status and a
+// body snippet); a 2xx with a non-WAV or oversized body is an upstream error
+// too — returning those as success would make browsers play noise or an error
+// page. A failure is Info, not Warn: writeError already warns with the 502/504
+// status, and this line is the exchange itself.
 func (s *TTSService) synthesize(ctx domain.Context, cfg ttsConfig, voice string, text string, speed float64) ([]byte, error) {
 	body, err := json.Marshal(upstreamReq{Input: text, Voice: voice, Speed: speed, ResponseFormat: "wav"})
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL+"/v1/audio/speech", bytes.NewReader(body))
+	url := cfg.URL + "/v1/audio/speech"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return nil, &domaintts.UpstreamUnreachableError{Err: err}
+		err = &domaintts.UpstreamUnreachableError{Err: err}
+		s.logExchange(ctx, url, 0, time.Since(start), 0, err)
+		return nil, err
 	}
+	// The elapsed time is read at the moment the record is written, not when
+	// the response head arrived: synthesis is "the whole body has arrived", and
+	// a service that sends headers at once and the audio for seconds after took
+	// seconds.
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, &domaintts.UpstreamError{StatusCode: resp.StatusCode, Detail: strings.TrimSpace(string(snippet))}
+		err = &domaintts.UpstreamError{StatusCode: resp.StatusCode, Detail: strings.TrimSpace(string(snippet))}
+		s.logExchange(ctx, url, resp.StatusCode, time.Since(start), 0, err)
+		return nil, err
 	}
 	audio, err := io.ReadAll(io.LimitReader(resp.Body, domaintts.MaxAudioBytes+1))
 	if err != nil {
-		return nil, &domaintts.UpstreamUnreachableError{Err: err}
+		err = &domaintts.UpstreamUnreachableError{Err: err}
+		s.logExchange(ctx, url, resp.StatusCode, time.Since(start), 0, err)
+		return nil, err
 	}
 	if len(audio) > domaintts.MaxAudioBytes {
-		return nil, &domaintts.UpstreamError{StatusCode: resp.StatusCode, Detail: "audio exceeds size limit"}
+		err = &domaintts.UpstreamError{StatusCode: resp.StatusCode, Detail: "audio exceeds size limit"}
+		s.logExchange(ctx, url, resp.StatusCode, time.Since(start), len(audio), err)
+		return nil, err
 	}
 	if !looksLikeWAV(audio) {
-		return nil, &domaintts.UpstreamError{StatusCode: resp.StatusCode, Detail: "upstream did not return WAV audio"}
+		err = &domaintts.UpstreamError{StatusCode: resp.StatusCode, Detail: "upstream did not return WAV audio"}
+		s.logExchange(ctx, url, resp.StatusCode, time.Since(start), len(audio), err)
+		return nil, err
 	}
+	s.logExchange(ctx, url, resp.StatusCode, time.Since(start), len(audio), nil)
 	return audio, nil
+}
+
+// logExchange records one request to the TTS service. The error class is what
+// tells a slow service (timeout, 504) from a wrong URL (unreachable, 502) from
+// a service that answered with an error (upstream status, 502) — three outcomes
+// with different fixes that share a status code in the access log.
+func (s *TTSService) logExchange(ctx domain.Context, url string, status int, elapsed time.Duration, size int, err error) {
+	if s.logger == nil {
+		return
+	}
+	attrs := []any{
+		"url", logutil.RedactURL(url),
+		"cached", false,
+		"status", status,
+		"elapsedMs", logutil.Millis(elapsed),
+		"bytes", size,
+	}
+	if err != nil {
+		attrs = append(attrs, "outcome", classifyTTSUpstreamError(err), "err", err)
+		s.logger.InfoContext(ctx, "tts upstream exchange failed", attrs...)
+		return
+	}
+	s.logger.InfoContext(ctx, "tts upstream exchange", attrs...)
+}
+
+// classifyTTSUpstreamError names the failure class of a synthesis error for the
+// log, with the same timeout test the interface layer applies in
+// isTTSUpstreamTimeout so the two never disagree on timeout vs unreachable.
+// The spellings match the language service client's, underscore included: a
+// value with a space in it would be quoted in a text log and miss a plain grep.
+func classifyTTSUpstreamError(err error) string {
+	var ue *domaintts.UpstreamError
+	if errors.As(err, &ue) {
+		return "upstream_status"
+	}
+	var uu *domaintts.UpstreamUnreachableError
+	if errors.As(err, &uu) {
+		var ne net.Error
+		if (errors.As(uu.Err, &ne) && ne.Timeout()) || errors.Is(uu.Err, context.DeadlineExceeded) {
+			return "timeout"
+		}
+		return "unreachable"
+	}
+	return "error"
 }
 
 // looksLikeWAV checks the RIFF/WAVE header; both cached entries and upstream
@@ -238,5 +317,11 @@ func looksLikeWAV(b []byte) bool {
 func (s *TTSService) warn(msg string, args ...any) {
 	if s.logger != nil {
 		s.logger.Warn(msg, args...)
+	}
+}
+
+func (s *TTSService) infoContext(ctx domain.Context, msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.InfoContext(ctx, msg, args...)
 	}
 }

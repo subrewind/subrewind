@@ -434,3 +434,70 @@ func TestManagerLemmatizeBeforeStart(t *testing.T) {
 		t.Fatal("lemmatize before start must fail")
 	}
 }
+
+// The subprocess exchange is logged like the external one: the URL (with the
+// port, so a relaunch on a new port is visible), the status, the elapsed time
+// and the item count. Lemmatize logs the batch size; Parse logs the token count.
+func TestManagerLogsSubprocessExchange(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix only")
+	}
+	logger, buf := captureLogger()
+	m := NewManager(python3Path(t), fakeScript(t, "ok"), logger)
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer m.Stop()
+
+	if _, err := m.Lemmatize(context.Background(), []string{"cats", "dogs"}); err != nil {
+		t.Fatalf("lemmatize: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"level=INFO", "language service exchange", "/lemmatize", "status=200", "count=2", "elapsedMs="} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q missing from the lemmatize exchange record; log: %s", want, out)
+		}
+	}
+
+	buf.Reset()
+	if _, err := m.Parse(context.Background(), "A cat"); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	out = buf.String()
+	for _, want := range []string{"language service exchange", "/parse", "status=200", "count=2"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q missing from the parse exchange record; log: %s", want, out)
+		}
+	}
+	// The sentence belongs to the access log's record of the request, not to the
+	// exchange — the exchange says which service answered, not what was asked.
+	if strings.Contains(out, "A cat") {
+		t.Errorf("the sentence must not be logged by the manager; log: %s", out)
+	}
+}
+
+// A failed subprocess exchange is still one record, carrying the error.
+func TestManagerLogsFailedExchange(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("posix only")
+	}
+	logger, buf := captureLogger()
+	m := NewManager(python3Path(t), fakeScript(t, "parse-bad"), logger)
+	if err := m.Start(context.Background()); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer m.Stop()
+
+	if _, err := m.Parse(context.Background(), "A cat"); err == nil {
+		t.Fatal("inconsistent parse response must be rejected")
+	}
+	out := buf.String()
+	if !strings.Contains(out, "language service exchange failed") || !strings.Contains(out, "err=") {
+		t.Errorf("a failed exchange must be recorded with its error; log: %s", out)
+	}
+	// The same failure classes as the external client's records: a subprocess
+	// that hangs must not be invisible to a search for outcome=unreachable.
+	if !strings.Contains(out, "outcome=bad_response") {
+		t.Errorf("a contract violation must be recorded as outcome=bad_response; log: %s", out)
+	}
+}

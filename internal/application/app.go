@@ -86,7 +86,8 @@ type App struct {
 // TTS service is updated too: SetTTS and SetLogger may run in either order, so
 // both assign it and whichever comes last takes effect. Capture is optional
 // like TTS (built only with Repos.Online) and logs the lemma catch-up failures
-// of a stored capture through it.
+// of a stored capture through it. Grammar keeps no logger of its own (see
+// GrammarService).
 func (a *App) SetLogger(l *slog.Logger) {
 	a.logger = l
 	a.Users.SetLogger(l)

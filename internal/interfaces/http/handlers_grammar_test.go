@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -167,7 +166,7 @@ func TestGrammarParseEndpointExternalService(t *testing.T) {
 		}
 	})
 
-	t.Run("502 language_upstream_error on non-2xx, message carries the status", func(t *testing.T) {
+	t.Run("502 language_upstream_error on non-2xx, message names the system", func(t *testing.T) {
 		bad, _ := fakeLanguageService(t, 404, `{"detail":"not a language service"}`, 0)
 		setLanguageURL(t, s, token, bad.URL)
 		rec, body := doJSON(t, s.router, "POST", "/api/v1/grammar/parse", token, map[string]string{"sentence": "Hi"}, nil, nil)
@@ -177,8 +176,11 @@ func TestGrammarParseEndpointExternalService(t *testing.T) {
 		if body["code"] != "language_upstream_error" {
 			t.Errorf("code = %v", body["code"])
 		}
-		if m, _ := body["message"].(string); !strings.Contains(m, "404") {
-			t.Errorf("message should carry the upstream status, got %q", m)
+		// The body says which system failed, not what it answered: the 404 and
+		// the upstream's own text belong in the log, where they cannot be used
+		// to probe the server's dependencies.
+		if m, _ := body["message"].(string); m != "language service returned an error" {
+			t.Errorf("message = %q, want the generic upstream wording", m)
 		}
 		// No silent fallback: the subprocess was available but must not be used.
 		if local.calls.Load() != 0 {

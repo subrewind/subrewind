@@ -153,8 +153,10 @@ func TestTTSSpeakEndpoint(t *testing.T) {
 		if e["code"] != "tts_upstream_error" {
 			t.Errorf("code = %v", e["code"])
 		}
-		if m, _ := e["message"].(string); !bytes.Contains([]byte(m), []byte("404")) {
-			t.Errorf("message should carry upstream status, got %q", m)
+		// The body says which system failed, not what it answered: the 404 and
+		// the upstream's own text belong in the log.
+		if m, _ := e["message"].(string); m != "tts service returned an error" {
+			t.Errorf("message = %q, want the generic upstream wording", m)
 		}
 	})
 

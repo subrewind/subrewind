@@ -43,7 +43,12 @@ case "$PLATFORM" in
   *)      PROD_DATA_DIR="$HOME/Library/Application Support/SubRewind" ;;
 esac
 PROD_LOG_FILE="$PROD_DATA_DIR/logs/subrewind.log"
-# Fallback log for nohup output: the server writes JSON logs to SUBREWIND_LOG_FILE;
+# The server takes only the directory from SUBREWIND_LOG_FILE and ignores its own
+# file name: it writes one fixed name per day, logs/subrewind-<YYYY-MM-DD>.log
+# (new file at the first write after midnight; the last 7 days are kept, older
+# ones deleted at startup and at the day switch). PROD_LOG_FILE itself is never
+# written to.
+# Fallback log for nohup output: the server writes JSON logs to the daily files;
 # stdout only carries output from things like a Go panic before logger init.
 NOHUP_LOG="$PROD_DATA_DIR/logs/subrewind.nohup.log"
 # Language-service (Python + spaCy) interpreter; prod and dev share the in-repo venv.
@@ -76,7 +81,7 @@ Usage: ./deploy.sh [build|start|stop|restart|status]
 
 Production instance: $PROD_ADDR
 Data dir: ${PROD_DATA_DIR} (platform-specific, see the file header)
-Log file: $PROD_LOG_FILE
+Log files: ${PROD_DATA_DIR}/logs/subrewind-YYYY-MM-DD.log (one per day, 7 kept)
 EOF
 }
 
@@ -275,9 +280,15 @@ wait_healthy() {
   return 1
 }
 
+# Print the tail of the server log and the nohup log. The server writes one file
+# per day (subrewind-<YYYY-MM-DD>.log), so the newest of them is today's; the
+# glob matches only the dated names, never subrewind.nohup.log.
 print_log_tail() {
-  if [ -f "$PROD_LOG_FILE" ]; then
-    tail -n 20 "$PROD_LOG_FILE" >&2 || true
+  local log
+  log="$(ls -1t "$PROD_DATA_DIR"/logs/subrewind-*.log 2>/dev/null | head -n 1 || true)"
+  if [ -n "$log" ] && [ -f "$log" ]; then
+    printf -- '--- %s ---\n' "$log" >&2
+    tail -n 20 "$log" >&2 || true
   fi
   if [ -s "$NOHUP_LOG" ]; then
     printf -- '--- %s ---\n' "$NOHUP_LOG" >&2
@@ -299,6 +310,11 @@ start_process() {
 
   prepare_langservice
   mkdir -p "$PROD_DATA_DIR/logs"
+  # The nohup log receives whatever the server writes outside its logger — Go
+  # panics with stack traces and file paths. It is created by the shell's umask
+  # (0644 by default), so tighten it to match the server's own log files.
+  : >>"$NOHUP_LOG"
+  chmod 600 "$NOHUP_LOG"
 
   # COOKIE_SECURE keeps its default auto: production is plain HTTP, and setting it
   # to true would stop browsers from sending the Cookie back. Start with absolute

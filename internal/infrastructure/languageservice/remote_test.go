@@ -3,10 +3,12 @@
 package languageservice
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -443,5 +445,93 @@ func TestParseRemoteUnparsableBaseURL(t *testing.T) {
 	var uu *grammar.UpstreamUnreachableError
 	if !errors.As(err, &uu) {
 		t.Fatalf("unparsable base URL must be UpstreamUnreachableError, got %v", err)
+	}
+}
+
+// captureLogger returns a logger writing text lines into the returned buffer at
+// the lowest level, so the tests can assert on what an exchange recorded.
+func captureLogger() (*slog.Logger, *bytes.Buffer) {
+	var buf bytes.Buffer
+	return slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})), &buf
+}
+
+// Every call leaves one Info record of the exchange with the external service:
+// the target URL, the status, the elapsed time and the token count. A failure
+// is still one record, with the error class — timeout and unreachable both
+// answer 502/504 but point at different fixes.
+func TestParseRemoteLogsExchange(t *testing.T) {
+	up := &stubUpstream{reply: twoTokenParse}
+	srv := up.start(t)
+	logger, buf := captureLogger()
+	m := NewRemoteManager()
+	m.SetLogger(logger)
+
+	// Success: URL, status, token count, elapsed.
+	if _, err := m.ParseRemote(context.Background(), srv.URL, "A cat"); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{"level=INFO", "language service exchange", "url=" + srv.URL + "/parse", "status=200", "count=2", "elapsedMs="} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q missing from the exchange record; log: %s", want, out)
+		}
+	}
+
+	// Upstream status: it answered something it should not have.
+	up.status, up.reply = http.StatusNotFound, `<html>404</html>`
+	buf.Reset()
+	if _, err := m.ParseRemote(context.Background(), srv.URL, "A cat"); err == nil {
+		t.Fatal("404 upstream must error")
+	}
+	out = buf.String()
+	for _, want := range []string{"language service exchange failed", "status=404", "outcome=upstream_status"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q missing from the failed exchange record; log: %s", want, out)
+		}
+	}
+
+	// Unreachable: nothing answered, status 0.
+	buf.Reset()
+	srv.Close()
+	if _, err := m.ParseRemote(context.Background(), srv.URL, "A cat"); err == nil {
+		t.Fatal("closed upstream must error")
+	}
+	out = buf.String()
+	for _, want := range []string{"outcome=unreachable", "status=0"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q missing from the unreachable exchange record; log: %s", want, out)
+		}
+	}
+}
+
+// A timeout is recorded as outcome=timeout, distinct from unreachable.
+func TestParseRemoteLogsTimeout(t *testing.T) {
+	up := &stubUpstream{reply: twoTokenParse, hang: 2 * time.Second}
+	srv := up.start(t)
+	logger, buf := captureLogger()
+	m := NewRemoteManager()
+	m.SetLogger(logger)
+	m.SetClientTimeoutForTest(100 * time.Millisecond)
+
+	if _, err := m.ParseRemote(context.Background(), srv.URL, "Hi"); err == nil {
+		t.Fatal("hanging upstream must time out")
+	}
+	out := buf.String()
+	if !strings.Contains(out, "outcome=timeout") || !strings.Contains(out, "status=0") {
+		t.Errorf("a timeout must be recorded as outcome=timeout with status=0; log: %s", out)
+	}
+}
+
+// A nil logger (the constructor default) must not panic on any path.
+func TestParseRemoteWithoutLoggerIsSilent(t *testing.T) {
+	up := &stubUpstream{reply: twoTokenParse}
+	srv := up.start(t)
+	m := NewRemoteManager()
+	if _, err := m.ParseRemote(context.Background(), srv.URL, "A cat"); err != nil {
+		t.Fatal(err)
+	}
+	srv.Close()
+	if _, err := m.ParseRemote(context.Background(), srv.URL, "A cat"); err == nil {
+		t.Fatal("closed upstream must error")
 	}
 }

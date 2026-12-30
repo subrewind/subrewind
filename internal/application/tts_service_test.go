@@ -9,12 +9,14 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/subrewind/subrewind/internal/domain"
 	"github.com/subrewind/subrewind/internal/domain/settings"
@@ -354,5 +356,87 @@ func TestTTSSpeakCacheReadFailureFallsThrough(t *testing.T) {
 	}
 	if res.Cached || calls.Load() != 1 {
 		t.Errorf("cache read failure must fall through to upstream: cached=%v calls=%d", res.Cached, calls.Load())
+	}
+}
+
+// Every synthesis leaves one Info record of the exchange with the user's TTS
+// service: the URL (base + /v1/audio/speech, nothing from the request), the
+// status, the elapsed time and the audio size. A cache hit is its own record,
+// marked cached, with no upstream call.
+func TestTTSSpeakLogsUpstreamExchange(t *testing.T) {
+	srv, calls, _ := fakeUpstream(t, 200, wavBytes("audio-A"))
+	cache := newMemCache()
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	svc := NewTTSService(fakeSettings{ttsSettingsMap(srv.URL, 1024)}, cache, logger)
+	ctx := context.Background()
+	in := SpeakInput{Text: "Hello there"}
+
+	// Miss: one exchange record with the URL and the audio size.
+	if _, err := svc.Speak(ctx, 1, in); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, want := range []string{"level=INFO", "tts upstream exchange", "url=" + srv.URL + "/v1/audio/speech", "cached=false", "status=200", "bytes=", "elapsedMs="} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q missing from the upstream exchange record; log: %s", want, out)
+		}
+	}
+	if strings.Contains(out, "Hello there") {
+		t.Errorf("the spoken text must not be logged; log: %s", out)
+	}
+
+	// Hit: a cache record, and the upstream is not called again.
+	buf.Reset()
+	if _, err := svc.Speak(ctx, 1, in); err != nil {
+		t.Fatal(err)
+	}
+	out = buf.String()
+	if !strings.Contains(out, "tts cache hit") || !strings.Contains(out, "cached=true") {
+		t.Errorf("cache hit must leave a cached record; log: %s", out)
+	}
+	if strings.Contains(out, "tts upstream exchange") || calls.Load() != 1 {
+		t.Errorf("a cache hit must not reach upstream; calls=%d log: %s", calls.Load(), out)
+	}
+}
+
+// A failed exchange is still one Info record, with the error class that tells
+// a wrong URL (unreachable) from a slow service (timeout).
+func TestTTSSpeakLogsFailedExchange(t *testing.T) {
+	// Nothing listens on port 1: unreachable, not a timeout.
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	svc := NewTTSService(fakeSettings{ttsSettingsMap("http://127.0.0.1:1", 1024)}, nil, logger)
+
+	if _, err := svc.Speak(context.Background(), 1, SpeakInput{Text: "Hi"}); err == nil {
+		t.Fatal("unreachable upstream must error")
+	}
+	out := buf.String()
+	for _, want := range []string{"level=INFO", "tts upstream exchange failed", "unreachable", "status=0"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("%q missing from the failed exchange record; log: %s", want, out)
+		}
+	}
+
+	// A hanging upstream is a timeout (504), classified as such. The handler
+	// waits on the request context with a ceiling: a client-side timeout does
+	// not reliably cancel the server's request context (the server only notices
+	// the dropped connection when it next reads or writes), and without the
+	// ceiling httptest.Server.Close would wait on the handler forever.
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer slow.Close()
+	buf.Reset()
+	svc = NewTTSServiceForTest(fakeSettings{ttsSettingsMap(slow.URL, 1024)}, nil, &http.Client{Timeout: 100 * time.Millisecond})
+	svc.logger = logger
+	if _, err := svc.Speak(context.Background(), 1, SpeakInput{Text: "Hi"}); err == nil {
+		t.Fatal("a hanging upstream must time out")
+	}
+	if out = buf.String(); !strings.Contains(out, "outcome=timeout") {
+		t.Errorf("a timeout must be classified as timeout; log: %s", out)
 	}
 }

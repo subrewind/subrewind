@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/subrewind/subrewind/internal/domain/grammar"
+	"github.com/subrewind/subrewind/internal/logutil"
 )
 
 // DefaultStartTimeout bounds how long Start waits for the subprocess to become
@@ -324,7 +325,10 @@ type lemmatizeResp struct {
 
 // Lemmatize lemmatizes a batch of tokens; the result is index-aligned with
 // tokens. An unavailable service or a failed request yields an error, and the
-// caller degrades (returns the tokens as-is).
+// caller degrades (returns the tokens as-is). The exchange with the subprocess
+// is logged at Info like the external one (see RemoteManager.ParseRemote): it
+// is a separate process over HTTP, and a slow or failed lemma batch is visible
+// nowhere else. The tokens are not logged — a batch can be thousands of entries.
 func (m *Manager) Lemmatize(ctx context.Context, tokens []string) ([][]string, error) {
 	m.mu.Lock()
 	available, port := m.available, m.port
@@ -345,25 +349,36 @@ func (m *Manager) Lemmatize(ctx context.Context, tokens []string) ([][]string, e
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
 		m.markCrashed("lemmatize request failed", err)
+		m.logExchange(ctx, url, 0, time.Since(start), len(tokens), outcomeUnreachable, err)
 		return nil, err
 	}
+	// The elapsed time is read at the moment the record is written, not when
+	// the response head arrived: a lemmatize batch is only done when its whole
+	// body has been read.
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("lemmatize: status %d", resp.StatusCode)
+		err = fmt.Errorf("lemmatize: status %d", resp.StatusCode)
+		m.logExchange(ctx, url, resp.StatusCode, time.Since(start), len(tokens), outcomeUpstreamStatus, err)
+		return nil, err
 	}
 	var out lemmatizeResp
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<20)).Decode(&out); err != nil {
 		m.markCrashed("lemmatize decode failed", err)
+		m.logExchange(ctx, url, resp.StatusCode, time.Since(start), len(tokens), outcomeBadResponse, err)
 		return nil, err
 	}
 	// Index alignment is the contract the processor relies on to map a lemma
 	// back to its token; a misaligned batch must not be used.
 	if len(out.Lemmas) != len(tokens) {
-		return nil, fmt.Errorf("lemmatize: response length %d != request %d", len(out.Lemmas), len(tokens))
+		err = fmt.Errorf("lemmatize: response length %d != request %d", len(out.Lemmas), len(tokens))
+		m.logExchange(ctx, url, resp.StatusCode, time.Since(start), len(tokens), outcomeBadResponse, err)
+		return nil, err
 	}
+	m.logExchange(ctx, url, resp.StatusCode, time.Since(start), len(tokens), "", nil)
 	return out.Lemmas, nil
 }
 
@@ -375,7 +390,9 @@ type parseReq struct {
 // Parse asks the language service to parse one English sentence into tokens and
 // a dependency tree. sentence must already have passed grammar.ValidSentence.
 // An unavailable service, a failed request or a malformed response yields an
-// error, which callers translate into 503.
+// error, which callers translate into 503. The exchange is logged at Info; the
+// use case (GrammarService.Parse) records the sentence, this records the port
+// and the elapsed time of the subprocess call.
 func (m *Manager) Parse(ctx context.Context, sentence string) (*grammar.ParseResult, error) {
 	m.mu.Lock()
 	available, port := m.available, m.port
@@ -396,38 +413,96 @@ func (m *Manager) Parse(ctx context.Context, sentence string) (*grammar.ParseRes
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
 	resp, err := m.httpClient.Do(req)
 	if err != nil {
 		m.markCrashed("parse request failed", err)
+		m.logExchange(ctx, url, 0, time.Since(start), 0, outcomeUnreachable, err)
 		return nil, err
 	}
+	// The elapsed time is read at the moment the record is written, not when
+	// the response head arrived: the parse is only done once its body has been
+	// read and checked.
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("parse: status %d", resp.StatusCode)
+		err = fmt.Errorf("parse: status %d", resp.StatusCode)
+		m.logExchange(ctx, url, resp.StatusCode, time.Since(start), 0, outcomeUpstreamStatus, err)
+		return nil, err
 	}
 	var out grammar.ParseResult
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxParseResponseBytes)).Decode(&out); err != nil {
 		m.markCrashed("parse decode failed", err)
+		m.logExchange(ctx, url, resp.StatusCode, time.Since(start), 0, outcomeBadResponse, err)
 		return nil, err
 	}
 	// Response sanity checks are shared with the remote (language.url) path: see
 	// validateParseResult.
 	if err := validateParseResult(&out); err != nil {
+		m.logExchange(ctx, url, resp.StatusCode, time.Since(start), 0, outcomeBadResponse, err)
 		return nil, err
 	}
+	m.logExchange(ctx, url, resp.StatusCode, time.Since(start), len(out.Tokens), "", nil)
 	return &out, nil
+}
+
+// The failure classes an exchange record can carry, named so that one grep
+// finds them on either path — the subprocess here and the external service in
+// RemoteManager. The spellings are the same (outcomeUnreachable,
+// outcomeUpstreamStatus); only outcomeBadResponse is the subprocess's own,
+// because an external service answers with a parse result whose contract is
+// checked by the same function and reported as an upstream status instead.
+const (
+	outcomeUnreachable    = "unreachable"
+	outcomeUpstreamStatus = "upstream_status"
+	outcomeBadResponse    = "bad_response"
+	outcomeTimeout        = "timeout"
+)
+
+// logExchange records one request to the subprocess at Info: the URL (which
+// carries the port, so a relaunch on a new port is visible), the status (0 when
+// nothing answered), the elapsed time and the item count — tokens of a parse,
+// or the request batch size of a lemmatize. A failure is Info for the same
+// reason as RemoteManager.ParseRemote: markCrashed already warns with the
+// cause when the subprocess is to blame, and this line is the exchange itself.
+// The message name and the outcome field are the same as the external client's,
+// so one grep finds every exchange with a language service whichever path took
+// it — a subprocess that hangs must not be invisible to a search for
+// outcome=unreachable.
+func (m *Manager) logExchange(ctx context.Context, url string, status int, elapsed time.Duration, count int, outcome string, err error) {
+	if m.logger == nil {
+		return
+	}
+	attrs := []any{
+		"url", logutil.RedactURL(url),
+		"status", status,
+		"elapsedMs", logutil.Millis(elapsed),
+		"count", count,
+	}
+	if err != nil {
+		m.logger.InfoContext(ctx, "language service exchange failed", append(attrs, "outcome", outcome, "err", err)...)
+		return
+	}
+	m.logger.InfoContext(ctx, "language service exchange", attrs...)
 }
 
 // validateParseResult enforces the parse contract on a decoded response, for
 // both the built-in subprocess and an external service: at least one token,
-// every token's i equal to its position and its head in range, exactly one
-// root, one fewer dependency edge than tokens, and each edge label matching the
-// dependent token's dep. The service and this process are separate programs, so
-// this validation is the only guarantee of the contract; the frontend indexes
-// tokens by these invariants and any violation would draw broken or
-// out-of-range graphs. It is one function on purpose: two copies of the same
-// invariants would drift, and the remote path must reject exactly what the
-// local path rejects.
+// every token's i equal to its position and its head in range, at least one
+// root whose head points at itself, one dependency edge per non-root token, and
+// each edge agreeing with its dependent token's dep and head.
+//
+// The graph is a forest, not a tree. spaCy emits one ROOT per sentence, and the
+// request (grammar.ValidSentence) caps characters but never limits the input to
+// a single sentence, so "Dogs bark. Cats meow." legitimately yields two roots.
+// server.py emits an edge for every token whose dep is not ROOT, so with r roots
+// the edge count is n-r, and connectivity across trees is deliberately not
+// checked: a root is the top of its own tree and nothing links it to another.
+//
+// The service and this process are separate programs, so this validation is the
+// only guarantee of the contract; the frontend indexes tokens by these
+// invariants and any violation would draw broken or out-of-range graphs. It is
+// one function on purpose: two copies of the same invariants would drift, and
+// the remote path must reject exactly what the local path rejects.
 func validateParseResult(out *grammar.ParseResult) error {
 	if len(out.Tokens) == 0 {
 		return errors.New("parse: empty tokens")
