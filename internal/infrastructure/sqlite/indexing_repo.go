@@ -198,10 +198,11 @@ func (r *JobRepository) MarkRunningAsInterrupted(ctx domain.Context) (int64, err
 	return res.RowsAffected()
 }
 
-// EnqueueInterrupted returns the interrupted jobs; this version does not re-run
-// them automatically, they are listed for observation only.
-func (r *JobRepository) EnqueueInterrupted(ctx domain.Context) ([]indexing.Job, error) {
-	rows, err := conn(ctx, r.db).QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE state='interrupted' ORDER BY id`)
+// ListInterrupted lists every interrupted job across owners, oldest first.
+// Startup recovery re-queues them; the list is not owner-scoped because the
+// recovery runs once for the whole process, before any request.
+func (r *JobRepository) ListInterrupted(ctx domain.Context) ([]indexing.Job, error) {
+	rows, err := conn(ctx, r.db).QueryContext(ctx, `SELECT `+jobCols+` FROM jobs WHERE state=? ORDER BY id`, indexing.JobInterrupted)
 	if err != nil {
 		return nil, err
 	}
@@ -487,9 +488,9 @@ func (r *CueRepository) CountRemainingLemmaScoped(ctx domain.Context, lang strin
 	return n, err
 }
 
-// lemmaScopeWhere appends the CueLemmaScope conditions to base: owner and
-// videoIds are ANDed when both are set. The returned args already include
-// baseArgs, in placeholder order.
+// lemmaScopeWhere appends the CueLemmaScope conditions to base: owner,
+// videoIds and directoryIds are ANDed when more than one is set. The returned
+// args already include baseArgs, in placeholder order.
 func lemmaScopeWhere(scope indexing.CueLemmaScope, base string, baseArgs ...any) (string, []any) {
 	where := base
 	args := baseArgs
@@ -500,6 +501,12 @@ func lemmaScopeWhere(scope indexing.CueLemmaScope, base string, baseArgs ...any)
 	if len(scope.VideoIDs) > 0 {
 		where += ` AND v.id IN (` + strings.Repeat("?,", len(scope.VideoIDs)-1) + `?)`
 		for _, id := range scope.VideoIDs {
+			args = append(args, id)
+		}
+	}
+	if len(scope.DirectoryIDs) > 0 {
+		where += ` AND v.directory_id IN (` + strings.Repeat("?,", len(scope.DirectoryIDs)-1) + `?)`
+		for _, id := range scope.DirectoryIDs {
 			args = append(args, id)
 		}
 	}

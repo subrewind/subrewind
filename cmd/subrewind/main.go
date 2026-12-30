@@ -197,12 +197,19 @@ func runServe() error {
 	app.Scheduler.SetLogger(logger)
 
 	// Startup recovery: jobs left running or queued by a previous process become
-	// interrupted, so the user can retry or drop them instead of watching them
-	// hang forever.
+	// interrupted, then go straight back to the queue with their scope intact.
+	// Every stage resumes by construction (reindex reads pending sets,
+	// lemmatize reads cues without lemmas, scan is idempotent), so the re-run
+	// continues where it stopped instead of starting over.
 	if n, err := app.Jobs.MarkInterruptedAtStartup(context.Background()); err != nil {
 		logger.Warn("mark interrupted jobs failed", "err", err)
 	} else if n > 0 {
 		logger.Info("interrupted jobs marked", "count", n)
+	}
+	if n, err := app.Jobs.RequeueInterruptedAtStartup(context.Background()); err != nil {
+		logger.Warn("requeue interrupted jobs failed", "err", err)
+	} else if n > 0 {
+		logger.Info("interrupted jobs re-queued", "count", n)
 	}
 
 	app.Worker.Start()

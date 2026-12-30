@@ -152,7 +152,7 @@ const ServerVersion = "0.1.0"
 
 // ContractVersion is the API contract version: a hardcoded package constant,
 // matching api/openapi.yaml's info.version.
-const ContractVersion = "1.3.0"
+const ContractVersion = "1.4.0"
 
 // Info assembles the owner-independent handshake info. Languages lists every
 // registered language processor (the registry decides, not a hardcoded list).

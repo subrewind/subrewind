@@ -30,10 +30,7 @@ func (r *JobRunner) runReindex(ctx context.Context, h JobHandle) error {
 		return err
 	}
 	total := len(sets)
-	if total == 0 {
-		h.SetProgress(1, "no pending subtitle sets")
-		return nil
-	}
+	failed := 0
 	for i := range sets {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -51,15 +48,36 @@ func (r *JobRunner) runReindex(ctx context.Context, h JobHandle) error {
 			if err := r.app.Repos.Sets.Save(ctx, s); err != nil {
 				return err
 			}
+			failed++
 		}
 	}
-	h.SetProgress(1, fmt.Sprintf("imported %d subtitle sets", total))
+	h.SetProgress(1, reindexDetail(total, failed))
+	// The lemma stage is queued even when nothing was imported. A run that was
+	// interrupted after the import leaves cues without lemmas behind, and with
+	// no pending set left there would be nothing to trigger the catch-up: the
+	// directory would stay half-indexed with no button able to finish it.
 	if auto, _ := r.autoNext(ctx, owner); auto {
-		if _, err := r.app.Jobs.Create(ctx, owner, JobCreateInput{Type: indexing.JobRebuildLemma}); err == nil {
-			r.logInfo("auto-next: rebuild-lemma queued")
+		if _, err := r.app.Jobs.CreateLemmatize(ctx, owner, h.Scope()); err == nil {
+			r.logInfo("auto-next: lemmatize queued")
+		} else {
+			r.logWarn("auto-next: lemmatize not queued", "err", err)
 		}
 	}
 	return nil
+}
+
+// reindexDetail is the job's final progress line. A set that fails to parse does
+// not fail the job — the reason is in import_error and in the log — so the count
+// is reported here rather than in the job's error.
+func reindexDetail(total, failed int) string {
+	switch {
+	case total == 0:
+		return "no pending subtitle sets"
+	case failed == 0:
+		return fmt.Sprintf("imported %d subtitle sets", total)
+	default:
+		return fmt.Sprintf("imported %d subtitle sets, %d failed", total-failed, failed)
+	}
 }
 
 // listPendingSets collects the sets whose import_state = pending, filtered by

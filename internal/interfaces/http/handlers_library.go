@@ -27,6 +27,14 @@ type mediaDirDTO struct {
 	CueCount     int64   `json:"cueCount"`
 	CreatedAt    string  `json:"createdAt"`
 	UpdatedAt    string  `json:"updatedAt"`
+	// ScanStartedAt / ScanCompletedAt are null until the event happened;
+	// ScanState is derived from them plus the two unfinished-work counts, never
+	// stored. The client picks its button from ScanState alone.
+	ScanStartedAt   *string `json:"scanStartedAt"`
+	ScanCompletedAt *string `json:"scanCompletedAt"`
+	ScanState       string  `json:"scanState"`
+	PendingSets     int64   `json:"pendingSets"`
+	NullLemmaCues   int64   `json:"nullLemmaCues"`
 }
 
 type mediaDirListDTO struct {
@@ -136,21 +144,30 @@ func (s *Server) handleDeleteDirectory(w http.ResponseWriter, r *http.Request) e
 
 func toDirDTO(d *library.MediaDirectory) mediaDirDTO {
 	dto := mediaDirDTO{
-		ID:         d.ID,
-		Path:       string(d.Path),
-		Enabled:    d.Enabled,
-		IndexScope: d.IndexScope,
-		SortOrder:  d.SortOrder,
-		VideoCount: d.VideoCount,
-		CueCount:   d.CueCount,
-		CreatedAt:  d.CreatedAt,
-		UpdatedAt:  d.UpdatedAt,
+		ID:            d.ID,
+		Path:          string(d.Path),
+		Enabled:       d.Enabled,
+		IndexScope:    d.IndexScope,
+		SortOrder:     d.SortOrder,
+		VideoCount:    d.VideoCount,
+		CueCount:      d.CueCount,
+		CreatedAt:     d.CreatedAt,
+		UpdatedAt:     d.UpdatedAt,
+		ScanState:     string(d.ScanState()),
+		PendingSets:   d.PendingSets,
+		NullLemmaCues: d.NullLemmaCues,
 	}
 	if d.HostPathHint != "" {
 		dto.HostPathHint = &d.HostPathHint
 	}
 	if d.Alias != "" {
 		dto.Alias = &d.Alias
+	}
+	if d.ScanStartedAt != "" {
+		dto.ScanStartedAt = &d.ScanStartedAt
+	}
+	if d.ScanCompletedAt != "" {
+		dto.ScanCompletedAt = &d.ScanCompletedAt
 	}
 	return dto
 }

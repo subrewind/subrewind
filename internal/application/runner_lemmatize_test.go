@@ -397,7 +397,7 @@ func TestCreateLemmatizeScope(t *testing.T) {
 	canceller := &recordingCanceller{}
 	svc := NewJobService(repo, domain.RealClock(), canceller)
 
-	scoped, err := svc.CreateLemmatize(context.Background(), 1, 42)
+	scoped, err := svc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{42}})
 	if err != nil {
 		t.Fatalf("CreateLemmatize(video 42): %v", err)
 	}
@@ -413,7 +413,7 @@ func TestCreateLemmatizeScope(t *testing.T) {
 
 	// Same type in flight: merged into it (a whole-library request widens the
 	// scope to whole library), no second job, no further wake.
-	merged, err := svc.CreateLemmatize(context.Background(), 1, 0)
+	merged, err := svc.CreateLemmatize(context.Background(), 1, JobScope{})
 	if err != nil {
 		t.Fatalf("second lemmatize while one is active must merge, got %v", err)
 	}
@@ -432,7 +432,7 @@ func TestCreateLemmatizeScope(t *testing.T) {
 	if err := repo.Update(context.Background(), done); err != nil {
 		t.Fatal(err)
 	}
-	all, err := svc.CreateLemmatize(context.Background(), 1, 0)
+	all, err := svc.CreateLemmatize(context.Background(), 1, JobScope{})
 	if err != nil {
 		t.Fatalf("CreateLemmatize(all): %v", err)
 	}
@@ -446,7 +446,7 @@ func TestCreateLemmatizeScope(t *testing.T) {
 func TestLemmatizeMutexWithRebuildLemma(t *testing.T) {
 	repo := &storeJobRepo{}
 	svc := NewJobService(repo, domain.RealClock(), nil)
-	if _, err := svc.CreateLemmatize(context.Background(), 1, 0); err != nil {
+	if _, err := svc.CreateLemmatize(context.Background(), 1, JobScope{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := svc.Create(context.Background(), 1, JobCreateInput{Type: indexing.JobRebuildLemma}); !errors.Is(err, domain.ErrConflict) {
@@ -462,7 +462,7 @@ func TestLemmatizeMutexWithRebuildLemma(t *testing.T) {
 	if _, err := svc.Create(context.Background(), 1, JobCreateInput{Type: indexing.JobRebuildLemma}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.CreateLemmatize(context.Background(), 1, 0); !errors.Is(err, domain.ErrConflict) {
+	if _, err := svc.CreateLemmatize(context.Background(), 1, JobScope{}); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("lemmatize while rebuild-lemma active without an executor must conflict, got %v", err)
 	}
 }

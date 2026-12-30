@@ -29,7 +29,8 @@ func Open(path string) (*sql.DB, error) {
 // transaction and existing versions are never edited. v1 is the account and
 // theme base — this project does not reuse any legacy database file, so there
 // is no pre-v1 history to carry over; v2 is the media library, subtitles, cues,
-// jobs and FTS5 indexes; v3 is the online-video storage.
+// jobs and FTS5 indexes; v3 is the online-video storage; v4 is the directory
+// scan timestamps.
 var migrations = []string{
 	`
 CREATE TABLE users (
@@ -325,6 +326,17 @@ ALTER TABLE videos_new RENAME TO videos;
 CREATE INDEX videos_owner_directory ON videos(owner_id, directory_id);
 CREATE INDEX videos_owner_path ON videos(owner_id, path);
 CREATE INDEX videos_owner_fingerprint ON videos(owner_id, fingerprint);
+`,
+	// v4 adds the two scan timestamps on media_directories. They are the only
+	// stored part of a directory's scan state: the state itself (never started /
+	// unfinished / finished) is derived from them plus two per-directory counts.
+	// A stored state column was rejected on purpose — it goes stale exactly when
+	// a job is interrupted, which is how a half-built lemma index ended up with
+	// nobody left to finish it. Both columns are nullable: NULL means "never
+	// happened".
+	`
+ALTER TABLE media_directories ADD COLUMN scan_started_at TEXT;
+ALTER TABLE media_directories ADD COLUMN scan_completed_at TEXT;
 `,
 }
 

@@ -5,6 +5,7 @@ package application
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -150,16 +151,65 @@ func (r *countingRunner) ids() []int64 {
 	return append([]int64{}, r.calls...)
 }
 
-// listOnlyDirs is a directory repository implementing only List (the only thing
-// the scan path uses; the other methods stay as embedded nil interfaces and
-// panic if called — that is a misconfigured fixture and should surface at once).
+// listOnlyDirs is a directory repository serving a fixed list. The scan path
+// reads the list once and then stamps scan_started_at / scan_completed_at on
+// each directory through Get / Update, so those two work on an in-memory copy
+// (a test can read the stamps back through get). The other methods stay as
+// embedded nil interfaces and panic if called — that is a misconfigured
+// fixture and should surface at once.
 type listOnlyDirs struct {
 	library.MediaDirectoryRepository
-	list func(ctx domain.Context, owner domain.OwnerID) ([]library.MediaDirectory, error)
+	list func(ctx context.Context, owner domain.OwnerID) ([]library.MediaDirectory, error)
+
+	mu   sync.Mutex
+	dirs []library.MediaDirectory
 }
 
-func (d listOnlyDirs) List(ctx domain.Context, owner domain.OwnerID) ([]library.MediaDirectory, error) {
-	return d.list(ctx, owner)
+func (d *listOnlyDirs) List(ctx context.Context, owner domain.OwnerID) ([]library.MediaDirectory, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	got, err := d.list(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
+	d.dirs = got
+	return append([]library.MediaDirectory(nil), got...), nil
+}
+
+func (d *listOnlyDirs) Get(ctx context.Context, owner domain.OwnerID, id int64) (*library.MediaDirectory, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range d.dirs {
+		if d.dirs[i].ID == id {
+			return &d.dirs[i], nil
+		}
+	}
+	return nil, domain.ErrNotFound
+}
+
+func (d *listOnlyDirs) Update(ctx context.Context, dir *library.MediaDirectory) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range d.dirs {
+		if d.dirs[i].ID == dir.ID {
+			d.dirs[i] = *dir
+			return nil
+		}
+	}
+	return domain.ErrNotFound
+}
+
+// get returns a copy of the stored directory (nil when absent).
+func (d *listOnlyDirs) get(id int64) *library.MediaDirectory {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range d.dirs {
+		if d.dirs[i].ID == id {
+			c := d.dirs[i]
+			return &c
+		}
+	}
+	return nil
 }
 
 // passthroughTx is a TxManager that opens no transaction: the in-memory
@@ -177,7 +227,7 @@ func (passthroughTx) WithTx(ctx domain.Context, fn func(domain.Context) error) e
 // in-memory settings implementation, and a job repository shared with the
 // Worker). scan.autoNext defaults to on: a successful scan queues a reindex job,
 // so Jobs must be wired too.
-func scanWorker(repo *storeJobRepo, settings *memSettingsRepo, dirs listOnlyDirs) *Worker {
+func scanWorker(repo *storeJobRepo, settings *memSettingsRepo, dirs *listOnlyDirs) *Worker {
 	app := &App{Repos: &Repos{Dirs: dirs},
 		Settings: NewSettingsService(settings, nil, passthroughTx{}),
 		Jobs:     NewJobService(repo, domain.RealClock(), nil),
@@ -200,7 +250,7 @@ func TestWorkerExecuteSucceeds(t *testing.T) {
 	repo := &storeJobRepo{}
 	j := seedQueuedScan(t, repo)
 
-	scanWorker(repo, newMemSettingsRepo(), listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
+	scanWorker(repo, newMemSettingsRepo(), &listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
 		return nil, nil
 	}}).execute(j)
 
@@ -221,7 +271,7 @@ func TestWorkerExecuteFailsWithReason(t *testing.T) {
 	boom := errors.New("directory listing failed")
 	j := seedQueuedScan(t, repo)
 
-	scanWorker(repo, newMemSettingsRepo(), listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
+	scanWorker(repo, newMemSettingsRepo(), &listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
 		return nil, boom
 	}}).execute(j)
 
@@ -240,7 +290,7 @@ func TestWorkerExecuteCancelledByContext(t *testing.T) {
 	repo := &storeJobRepo{}
 	j := seedQueuedScan(t, repo)
 
-	scanWorker(repo, newMemSettingsRepo(), listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
+	scanWorker(repo, newMemSettingsRepo(), &listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
 		return nil, context.Canceled
 	}}).execute(j)
 
@@ -263,7 +313,7 @@ func TestWorkerExecuteSkipsJobNotQueued(t *testing.T) {
 		j.State = state // the snapshot pick got already carries this state
 		ran := false
 
-		scanWorker(repo, newMemSettingsRepo(), listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
+		scanWorker(repo, newMemSettingsRepo(), &listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
 			ran = true
 			return nil, nil
 		}}).execute(j)
@@ -303,7 +353,7 @@ func TestWorkerExecuteDoesNotOverwriteInterrupted(t *testing.T) {
 		probeErr = repo.Update(context.Background(), &cur)
 	}
 
-	scanWorker(repo, settings, listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
+	scanWorker(repo, settings, &listOnlyDirs{list: func(context.Context, domain.OwnerID) ([]library.MediaDirectory, error) {
 		return nil, nil
 	}}).execute(j)
 
@@ -947,5 +997,40 @@ func TestWorkerQueueFollowUpWithoutStartIsRefused(t *testing.T) {
 	w := NewWorker(repo)
 	if w.QueueFollowUp(1, j.ID, JobCreateInput{Type: indexing.JobLemmatize}) {
 		t.Error("not started: follow-up must be refused")
+	}
+}
+
+// panickingRunner is a runner with a bug: Run panics.
+type panickingRunner struct{}
+
+func (panickingRunner) Run(ctx context.Context, h JobHandle) error {
+	panic("nil map write in the scan runner")
+}
+
+// A panic in a runner is a bug and must not take the process down: execute
+// turns it into the job's failure, so the job reads failed with the panic
+// value as its reason and the worker loop is free to pick the next job.
+func TestWorkerExecuteTurnsRunnerPanicIntoFailure(t *testing.T) {
+	repo := &storeJobRepo{}
+	j := seedQueuedScan(t, repo)
+
+	w := NewWorker(repo)
+	w.SetRunner(panickingRunner{})
+	w.execute(j) // must not panic out
+
+	got := repo.get(j.ID)
+	if got.State != indexing.JobFailed {
+		t.Fatalf("state = %s, want failed", got.State)
+	}
+	if !strings.Contains(got.Error, "nil map write in the scan runner") {
+		t.Errorf("error = %q, want the panic value in the reason", got.Error)
+	}
+	// The claim is released: a second pickup of the same job is refused by the
+	// state machine, and the worker can still run another job.
+	next := seedQueuedScan(t, repo)
+	w.SetRunner(&countingRunner{})
+	w.execute(next)
+	if got := repo.get(next.ID); got.State != indexing.JobCancelled && got.State != indexing.JobSucceeded {
+		t.Errorf("the worker must keep working after a panic; next job state = %s", got.State)
 	}
 }

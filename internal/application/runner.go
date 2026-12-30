@@ -93,17 +93,24 @@ func (r *JobRunner) runScan(ctx context.Context, h JobHandle) error {
 	}
 
 	var unreachable []string
-	for di, d := range targets {
+	for di := range targets {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		d := &targets[di]
 		h.SetProgress(float64(di)/float64(len(targets)), "scanning "+string(d.Path))
+		if err := r.markScanStarted(ctx, owner, d); err != nil {
+			return err
+		}
 		found, _, err := scanDirectory(ctx, string(d.Path))
 		if err != nil {
 			unreachable = append(unreachable, fmt.Sprintf("%s: %v", d.Path, err))
 			continue
 		}
-		if err := r.scanOneDirectory(ctx, h, owner, d, found, opt); err != nil {
+		if err := r.scanOneDirectory(ctx, h, owner, *d, found, opt); err != nil {
+			return err
+		}
+		if err := r.markScanCompleted(ctx, owner, d); err != nil {
 			return err
 		}
 	}
@@ -133,6 +140,45 @@ type ScanPartialError struct{ Unreachable []string }
 
 func (e *ScanPartialError) Error() string {
 	return "unreachable directories: " + strings.Join(e.Unreachable, "; ")
+}
+
+// markScanStarted records on the directory that a scan was requested for it.
+// Called right before the directory is walked, so a scan that dies half-way
+// still leaves the directory reading "unfinished" instead of "never started".
+// The timestamp is written only when absent (MarkScanStarted); the directory is
+// re-read so the aggregate's state is the stored one and not the runner's
+// stale copy from the directory listing.
+func (r *JobRunner) markScanStarted(ctx context.Context, owner domain.OwnerID, d *library.MediaDirectory) error {
+	if d.ScanStartedAt != "" {
+		return nil
+	}
+	cur, err := r.app.Repos.Dirs.Get(ctx, owner, d.ID)
+	if err != nil {
+		return err
+	}
+	cur.MarkScanStarted(nowISO())
+	if err := r.app.Repos.Dirs.Update(ctx, cur); err != nil {
+		return err
+	}
+	d.ScanStartedAt = cur.ScanStartedAt
+	return nil
+}
+
+// markScanCompleted records on the directory that its walk finished
+// successfully. It is written even when the whole job ends failed because
+// another directory was unreachable: this directory's files are in the library.
+// The directory is re-read for the same reason as markScanStarted.
+func (r *JobRunner) markScanCompleted(ctx context.Context, owner domain.OwnerID, d *library.MediaDirectory) error {
+	cur, err := r.app.Repos.Dirs.Get(ctx, owner, d.ID)
+	if err != nil {
+		return err
+	}
+	cur.MarkScanCompleted(nowISO())
+	if err := r.app.Repos.Dirs.Update(ctx, cur); err != nil {
+		return err
+	}
+	d.ScanCompletedAt = cur.ScanCompletedAt
+	return nil
 }
 
 // scanOptions is the settings snapshot one scan uses (runScan reads it once and

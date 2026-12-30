@@ -226,6 +226,24 @@ func (j *Job) MarkCancelled(now string) error {
 	return nil
 }
 
+// MarkRetried puts an interrupted job back in the queue (interrupted → queued):
+// startup recovery. The job keeps its id, type and scope; the stale progress,
+// detail, error and timestamps of the interrupted run are cleared so the record
+// reads as a fresh queue entry. CreatedAt stays — it is when the job was
+// requested, which did not change.
+func (j *Job) MarkRetried() error {
+	if err := CheckTransition(j.State, JobQueued); err != nil {
+		return err
+	}
+	j.State = JobQueued
+	j.Progress = nil
+	j.Detail = ""
+	j.Error = ""
+	j.StartedAt = ""
+	j.FinishedAt = ""
+	return nil
+}
+
 // JobRepository is the repository port for jobs.
 type JobRepository interface {
 	Create(ctx domain.Context, j *Job) error
@@ -270,16 +288,20 @@ type JobRepository interface {
 	// too (see CanTransition on queued → interrupted). Returns the number of
 	// rows affected.
 	MarkRunningAsInterrupted(ctx domain.Context) (int64, error)
-	EnqueueInterrupted(ctx domain.Context) ([]Job, error)
+	// ListInterrupted lists every interrupted job across owners (startup
+	// recovery re-queues them).
+	ListInterrupted(ctx domain.Context) ([]Job, error)
 }
 
 // CueLemmaScope is the range of a lemma query. The zero value means no filter
 // (the whole table). A non-zero Owner restricts to cues whose video belongs to
-// that owner; a non-empty VideoIDs restricts to those videos' cues. Both set
+// that owner; a non-empty VideoIDs restricts to those videos' cues; a non-empty
+// DirectoryIDs restricts to cues whose video lies in those directories. All set
 // are ANDed.
 type CueLemmaScope struct {
-	Owner    domain.OwnerID
-	VideoIDs []int64
+	Owner        domain.OwnerID
+	VideoIDs     []int64
+	DirectoryIDs []int64
 }
 
 // JobQuery filters the job list.

@@ -850,10 +850,28 @@ func TestRunReindexImportsPendingSets(t *testing.T) {
 	if got := scanGetSet(t, f.scanSubRepos, f.setID); got.ImportState != library.ImportImported {
 		t.Errorf("pending set must be imported, got %s", got.ImportState)
 	}
-	// autoNext on: a rebuild-lemma job is queued after the import.
-	active, _ := f.runner.app.Repos.Jobs.ListActive(context.Background(), 1, []string{indexing.JobRebuildLemma})
+	// autoNext on: a lemmatize job is queued after the import.
+	active, _ := f.runner.app.Repos.Jobs.ListActive(context.Background(), 1, []string{indexing.JobLemmatize})
 	if len(active) != 1 {
-		t.Errorf("auto-next must queue one rebuild-lemma job, got %+v", active)
+		t.Errorf("auto-next must queue one lemmatize job, got %+v", active)
+	}
+}
+
+// The lemma stage must be queued even when reindex had nothing to import. A run
+// interrupted after the import leaves cues without lemmas behind, and with no
+// pending set left nothing else would ever trigger the catch-up — the directory
+// would stay half-indexed with no button able to finish it.
+func TestRunReindexQueuesLemmatizeWithoutPendingSets(t *testing.T) {
+	f, h := reindexFixture(t, false)
+	if _, err := f.db.Exec(`UPDATE subtitle_sets SET import_state='imported' WHERE id=?`, f.setID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.runner.runReindex(context.Background(), h); err != nil {
+		t.Fatal(err)
+	}
+	active, _ := f.runner.app.Repos.Jobs.ListActive(context.Background(), 1, []string{indexing.JobLemmatize})
+	if len(active) != 1 {
+		t.Errorf("auto-next must queue one lemmatize job even with nothing imported, got %+v", active)
 	}
 }
 
@@ -1155,14 +1173,21 @@ func TestRunScanUnreachableDirectoryFails(t *testing.T) {
 	}
 }
 
-// scanDirs is a directory repository serving a fixed list.
+// scanDirs is a directory repository serving a fixed list. Get and Update work
+// on the list so the scan's scan-state stamps are really stored and a test can
+// read them back; the other methods have no use in these tests.
 type scanDirs []library.MediaDirectory
 
 func (d scanDirs) List(ctx context.Context, owner domain.OwnerID) ([]library.MediaDirectory, error) {
 	return d, nil
 }
 
-func (scanDirs) Get(ctx context.Context, owner domain.OwnerID, id int64) (*library.MediaDirectory, error) {
+func (d scanDirs) Get(ctx context.Context, owner domain.OwnerID, id int64) (*library.MediaDirectory, error) {
+	for i := range d {
+		if d[i].ID == id {
+			return &d[i], nil
+		}
+	}
 	return nil, domain.ErrNotFound
 }
 func (scanDirs) FindByPath(ctx context.Context, owner domain.OwnerID, path library.MediaPath) (*library.MediaDirectory, error) {
@@ -1172,7 +1197,7 @@ func (scanDirs) Create(ctx context.Context, d *library.MediaDirectory) error {
 	return domain.ErrUnsupported
 }
 func (scanDirs) Update(ctx context.Context, d *library.MediaDirectory) error {
-	return domain.ErrUnsupported
+	return nil
 }
 func (scanDirs) Delete(ctx context.Context, owner domain.OwnerID, id int64) error {
 	return domain.ErrUnsupported
@@ -1236,5 +1261,41 @@ func TestRunScanAutoNextOff(t *testing.T) {
 	}
 	if n, _ := jobs.CountActive(context.Background(), 1, indexing.JobReindex); n != 0 {
 		t.Errorf("no reindex with autoNext off, got %d active", n)
+	}
+}
+
+// The scan stamps the directory: scan_started_at right before its walk and
+// scan_completed_at after the walk finished, so a directory whose scan died
+// in between reads "started but not finished" — which is what keeps the
+// resume button on it.
+func TestRunScanStampsDirectoryScanState(t *testing.T) {
+	r, db, _, _ := scanFixture(t)
+	in := t.TempDir()
+	writeVideo(t, in, "v.mp4", []byte("x"))
+	unreachable := filepath.Join(t.TempDir(), "gone")
+	settings := infsq.NewSettingsRepository(db)
+	r.app.Repos.Settings = settings
+	r.app.Settings = NewSettingsService(settings, nil, infsq.NewTxManager(db))
+	jobs := infsq.NewJobRepository(db)
+	r.app.Repos.Jobs = jobs
+	r.app.Jobs = NewJobService(jobs, domain.RealClock(), nil)
+	dirs := scanDirs([]library.MediaDirectory{
+		{ID: 1, Path: library.MediaPath(in), Enabled: true},
+		{ID: 2, Path: library.MediaPath(unreachable), Enabled: true},
+	})
+	r.app.Repos.Dirs = dirs
+
+	// The unreachable directory fails the job, but the reachable one was
+	// walked to the end and must carry both stamps.
+	if err := r.runScan(context.Background(), scanQuietHandle{}); err == nil {
+		t.Fatal("an unreachable directory must fail the scan")
+	}
+	if d := dirs[0]; d.ScanStartedAt == "" || d.ScanCompletedAt == "" {
+		t.Errorf("walked directory must have both stamps, got %+v", d)
+	}
+	if d := dirs[1]; d.ScanStartedAt == "" {
+		t.Errorf("attempted directory must carry the started stamp, got %+v", d)
+	} else if d.ScanCompletedAt != "" {
+		t.Errorf("unwalked directory must not carry the completed stamp, got %+v", d)
 	}
 }

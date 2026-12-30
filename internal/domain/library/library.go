@@ -44,9 +44,69 @@ type MediaDirectory struct {
 	SortOrder    int
 	CreatedAt    string
 	UpdatedAt    string
+	// ScanStartedAt / ScanCompletedAt are the only stored facts behind the
+	// directory's scan state: when a scan was first requested for it, and when
+	// one last finished successfully. Empty until the event happens.
+	ScanStartedAt   string
+	ScanCompletedAt string
 	// Derived statistics, filled at query time.
 	VideoCount int64
 	CueCount   int64
+	// PendingSets counts sets still waiting to be parsed into cues; NullLemmaCues
+	// counts cues of imported sets that have no lemma data yet. Together they are
+	// the directory's unfinished work.
+	PendingSets   int64
+	NullLemmaCues int64
+}
+
+// ScanState is a directory's progress through "scan + index" (ubiquitous
+// language §4). It is never stored: a stored state goes stale exactly when a
+// job is interrupted, and a stale "running" is indistinguishable from a real
+// one — so the state is derived from the two timestamps and the unfinished-work
+// counts instead.
+type ScanState string
+
+const (
+	// ScanNotStarted means no scan was ever requested for the directory.
+	ScanNotStarted ScanState = "not_started"
+	// ScanUnfinished means a scan was requested but the work is not all done:
+	// either no scan ever completed, or sets / lemmas are still missing.
+	ScanUnfinished ScanState = "unfinished"
+	// ScanFinished means a scan completed and nothing is left to do.
+	ScanFinished ScanState = "finished"
+)
+
+// ScanState derives the directory's state. A failed set does not count as
+// unfinished work: import_state='failed' is terminal and a resume must not
+// retry it forever, so only pending sets and un-lemmatized cues are considered.
+func (d MediaDirectory) ScanState() ScanState {
+	if d.ScanStartedAt == "" {
+		return ScanNotStarted
+	}
+	if d.ScanCompletedAt == "" || d.PendingSets > 0 || d.NullLemmaCues > 0 {
+		return ScanUnfinished
+	}
+	return ScanFinished
+}
+
+// HasUnfinishedWork reports whether anything is left to do for this directory.
+func (d MediaDirectory) HasUnfinishedWork() bool {
+	return d.PendingSets > 0 || d.NullLemmaCues > 0
+}
+
+// MarkScanStarted records that a scan was requested for the directory. Only the
+// first call writes: the field answers "was a scan ever requested", and a
+// resume must not lose that.
+func (d *MediaDirectory) MarkScanStarted(now string) {
+	if d.ScanStartedAt != "" {
+		return
+	}
+	d.ScanStartedAt = now
+}
+
+// MarkScanCompleted records that a scan finished successfully.
+func (d *MediaDirectory) MarkScanCompleted(now string) {
+	d.ScanCompletedAt = now
 }
 
 // VideoSource is where a video came from (ubiquitous language §3, video.source).

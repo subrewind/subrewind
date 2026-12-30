@@ -748,7 +748,7 @@ func TestCaptureDoesNotLogLemmatizeConflict(t *testing.T) {
 
 type failingJobCreator struct{}
 
-func (failingJobCreator) CreateLemmatize(ctx domain.Context, owner domain.OwnerID, videoID int64) (*indexing.Job, error) {
+func (failingJobCreator) CreateLemmatize(ctx domain.Context, owner domain.OwnerID, scope JobScope) (*indexing.Job, error) {
 	return nil, errors.New("jobs table is read-only")
 }
 

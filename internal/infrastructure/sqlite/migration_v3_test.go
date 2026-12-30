@@ -37,19 +37,21 @@ func TestMigrateV3(t *testing.T) {
 		t.Fatalf("Migrate: %v", err)
 	}
 
+	// Migrate applies every version above the current one, so a v2 database
+	// ends up at the latest version, not at v3.
 	var version int
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 3 {
-		t.Errorf("user_version = %d, want 3", version)
+	if version != len(migrations) {
+		t.Errorf("user_version = %d, want %d", version, len(migrations))
 	}
 	var rows int
 	if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&rows); err != nil {
 		t.Fatal(err)
 	}
-	if rows != 3 {
-		t.Errorf("schema_migrations has %d rows, want 3", rows)
+	if rows != len(migrations) {
+		t.Errorf("schema_migrations has %d rows, want %d", rows, len(migrations))
 	}
 
 	t.Run("nothing_lost", func(t *testing.T) {
@@ -241,8 +243,8 @@ func TestMigrateV3(t *testing.T) {
 		if err := db.QueryRow(`SELECT COUNT(*) FROM schema_migrations`).Scan(&rows); err != nil {
 			t.Fatal(err)
 		}
-		if rows != 3 {
-			t.Errorf("schema_migrations has %d rows after a second Migrate, want 3", rows)
+		if rows != len(migrations) {
+			t.Errorf("schema_migrations has %d rows after a second Migrate, want %d", rows, len(migrations))
 		}
 	})
 }

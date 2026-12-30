@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 
 	"github.com/subrewind/subrewind/internal/domain"
@@ -19,6 +20,23 @@ type JobService struct {
 	jobs      jobRepo
 	clock     domain.Clock
 	canceller jobCanceller
+	logger    *slog.Logger
+}
+
+// SetLogger injects the logger (assembly time). Only startup recovery logs;
+// nil keeps it silent so tests need no setup.
+func (s *JobService) SetLogger(l *slog.Logger) { s.logger = l }
+
+func (s *JobService) logWarn(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.Warn(msg, args...)
+	}
+}
+
+func (s *JobService) logInfo(msg string, args ...any) {
+	if s.logger != nil {
+		s.logger.Info(msg, args...)
+	}
 }
 
 type jobRepo interface {
@@ -31,6 +49,13 @@ type jobRepo interface {
 	ListActive(ctx domain.Context, owner domain.OwnerID, types []string) ([]indexing.Job, error)
 	UpdateScopeIfUnchanged(ctx domain.Context, id int64, expected, next string) (bool, error)
 	MarkRunningAsInterrupted(ctx domain.Context) (int64, error)
+}
+
+// interruptedLister is the one extra read startup recovery needs beyond
+// jobRepo. It is a separate port so the test doubles for JobService (which
+// never recover a restart) do not have to carry it.
+type interruptedLister interface {
+	ListInterrupted(ctx domain.Context) ([]indexing.Job, error)
 }
 
 // jobCanceller is the application-internal port to the "job executor": wake it
@@ -100,6 +125,13 @@ func isEmptyScope(sc JobScope) bool {
 // — run concurrently, lemmatize's fresh writes get cleared, or rebuild-lemma's
 // clear is followed by lemmatize writing back from a stale snapshot; either
 // interleaving leaves a mixed index ("some lemmas are from before the rebuild").
+//
+// scan and reindex are deliberately not in any group. The Worker runs one job
+// at a time, so two queued scans cannot interleave; what mutual exclusion
+// bought for them was a 409 on the second click, which only told the user
+// "something is running" without offering a way to wait for it. A scan for
+// another directory now queues instead, and a scan for the same directory is
+// deduplicated (see Create).
 var mutexGroups = [][]string{
 	lemmaGroup,
 }
@@ -112,9 +144,12 @@ var mutexGroups = [][]string{
 var lemmaGroup = []string{indexing.JobRebuildLemma, indexing.JobLemmatize}
 
 // conflictsWithActive tells whether jobType conflicts with one of the owner's
-// in-flight jobs. A type in no group (scan / remove-directory) is still handled
-// as "only one of the same type".
+// in-flight jobs. A type in no group (remove-directory) is still handled as
+// "only one of the same type"; scan and reindex are exempt — see mutexGroups.
 func (s *JobService) conflictsWithActive(ctx domain.Context, owner domain.OwnerID, jobType string) (bool, error) {
+	if jobType == indexing.JobScan || jobType == indexing.JobReindex {
+		return false, nil
+	}
 	types := []string{jobType}
 	for _, g := range mutexGroups {
 		if slices.Contains(g, jobType) {
@@ -136,6 +171,12 @@ func (s *JobService) conflictsWithActive(ctx domain.Context, owner domain.OwnerI
 
 // Create checks mutual exclusion and creates the job (queued); the Worker
 // picks it up.
+//
+// A scan is idempotent per directory: when an in-flight scan already covers
+// the requested directories, that job is returned instead of a second one
+// being queued (the caller cannot tell "already running" from "started now"
+// by the state alone, but it gets the one job that will do the work). A scan
+// of different directories queues behind it.
 func (s *JobService) Create(ctx domain.Context, owner domain.OwnerID, in JobCreateInput) (*indexing.Job, error) {
 	if !indexing.ValidJobType(in.Type) {
 		return nil, domain.ErrInvalid
@@ -146,6 +187,11 @@ func (s *JobService) Create(ctx domain.Context, owner domain.OwnerID, in JobCrea
 		// otherwise a caller could build a job with an arbitrary, meaningless
 		// scope.
 		return nil, domain.ErrInvalid
+	}
+	if in.Type == indexing.JobScan {
+		if existing, err := s.findCoveringScan(ctx, owner, in.Scope); err != nil || existing != nil {
+			return existing, err
+		}
 	}
 	// Mutual exclusion: only one queued/running of the same type (or group).
 	busy, err := s.conflictsWithActive(ctx, owner, in.Type)
@@ -268,6 +314,84 @@ func (s *JobService) MarkInterruptedAtStartup(ctx domain.Context) (int64, error)
 	return s.jobs.MarkRunningAsInterrupted(ctx)
 }
 
+// RequeueInterruptedAtStartup completes startup recovery: every interrupted job
+// — the ones just marked and any left over from an earlier restart — goes back
+// to queued with the same id, type and scope, and the executor is woken once.
+//
+// Why re-queue instead of leaving the user a retry: an interrupted job's own
+// stages are resumable by construction (reindex only reads pending sets,
+// lemmatize only reads cues without lemmas, scan is idempotent), so re-running
+// the same job continues where it stopped rather than starting over. Without
+// this the record sat in `interrupted` forever, and a half-built lemma index
+// had nothing left to finish it — that was the "lemma index stuck at half"
+// defect.
+//
+// A job whose re-queue is rejected by the state machine is left as it is and
+// logged; it was not interrupted any more by the time we got to it.
+func (s *JobService) RequeueInterruptedAtStartup(ctx context.Context) (requeued int, err error) {
+	lister, ok := s.jobs.(interruptedLister)
+	if !ok {
+		return 0, nil
+	}
+	stale, err := lister.ListInterrupted(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for i := range stale {
+		j := &stale[i]
+		if err := j.MarkRetried(); err != nil {
+			s.logWarn("startup recovery: interrupted job could not be re-queued", "id", j.ID, "type", j.Type, "err", err)
+			continue
+		}
+		if err := s.jobs.Update(ctx, j); err != nil {
+			return requeued, err
+		}
+		requeued++
+		s.logInfo("startup recovery: re-queued interrupted job", "id", j.ID, "type", j.Type, "scope", j.Scope)
+	}
+	if requeued > 0 {
+		s.wake()
+	}
+	return requeued, nil
+}
+
+// findCoveringScan returns the owner's in-flight scan that already covers
+// every requested directory, or nil. An in-flight full scan (no scope) covers
+// anything; a scoped one covers the request when its directory set is a
+// superset of the request's. A request with no directories (full scan) is only
+// covered by an in-flight full scan.
+func (s *JobService) findCoveringScan(ctx domain.Context, owner domain.OwnerID, scope JobScope) (*indexing.Job, error) {
+	active, err := s.jobs.ListActive(ctx, owner, []string{indexing.JobScan})
+	if err != nil || len(active) == 0 {
+		return nil, err
+	}
+	for i := range active {
+		var sc JobScope
+		if active[i].Scope != "" {
+			if err := jsonUnmarshalScope(active[i].Scope, &sc); err != nil {
+				continue
+			}
+		}
+		if len(sc.DirectoryIDs) == 0 {
+			return &active[i], nil
+		}
+		if len(scope.DirectoryIDs) == 0 {
+			continue
+		}
+		covers := true
+		for _, id := range scope.DirectoryIDs {
+			if !slices.Contains(sc.DirectoryIDs, id) {
+				covers = false
+				break
+			}
+		}
+		if covers {
+			return &active[i], nil
+		}
+	}
+	return nil, nil
+}
+
 // PhaseJobActive tells whether the owner has a phase job (scan / reindex /
 // rebuild-lemma / lemmatize) queued or running. The rescan scheduler uses it to
 // implement "only trigger while no phase runs" (§4.3.4).
@@ -325,11 +449,7 @@ func (s *JobService) CreateScheduledScan(ctx domain.Context, owner domain.OwnerI
 // the job just finished (or another merge won), so re-decide — retries are
 // bounded; exhaustion means the table keeps changing and an error is returned
 // rather than silently giving up.
-func (s *JobService) CreateLemmatize(ctx context.Context, owner domain.OwnerID, videoID int64) (*indexing.Job, error) {
-	in := JobCreateInput{Type: indexing.JobLemmatize}
-	if videoID != 0 {
-		in.Scope = JobScope{VideoIDs: []int64{videoID}}
-	}
+func (s *JobService) CreateLemmatize(ctx context.Context, owner domain.OwnerID, scope JobScope) (*indexing.Job, error) {
 	const maxAttempts = 5
 	for range maxAttempts {
 		active, err := s.jobs.ListActive(ctx, owner, lemmaGroup)
@@ -348,75 +468,92 @@ func (s *JobService) CreateLemmatize(ctx context.Context, owner domain.OwnerID, 
 		}
 		switch {
 		case lemma != nil:
-			merged, err := s.mergeIntoLemmatize(ctx, lemma, videoID)
+			merged, err := s.mergeIntoLemmatize(ctx, lemma, scope)
 			if errors.Is(err, errScopeChanged) {
 				continue // target just finished / another merge won: re-decide
 			}
 			return merged, err
 		case rebuild != nil:
-			if s.canceller == nil || !s.canceller.QueueFollowUp(owner, rebuild.ID, JobCreateInput{Type: indexing.JobLemmatize}) {
+			if s.canceller == nil || !s.canceller.QueueFollowUp(owner, rebuild.ID, JobCreateInput{Type: indexing.JobLemmatize, Scope: scope}) {
 				return nil, domain.ErrConflict
 			}
 			return nil, nil
 		}
-		j, err := s.Create(ctx, owner, in)
+		j, err := s.Create(ctx, owner, JobCreateInput{Type: indexing.JobLemmatize, Scope: scope})
 		if errors.Is(err, domain.ErrConflict) {
 			continue // a same-group job appeared between ListActive and Create: retry
 		}
 		return j, err
 	}
-	return nil, fmt.Errorf("lemmatize for video %d: active job kept changing after %d attempts", videoID, maxAttempts)
+	return nil, fmt.Errorf("lemmatize for scope %+v: active job kept changing after %d attempts", scope, maxAttempts)
 }
 
-// mergeIntoLemmatize merges videoID into the scope of the in-flight lemmatize
-// target. An empty target scope means whole library, which already covers
-// everything: nothing is written (writing would narrow the full scope).
-func (s *JobService) mergeIntoLemmatize(ctx context.Context, target *indexing.Job, videoID int64) (*indexing.Job, error) {
-	if videoID == 0 {
-		if target.Scope == "" {
-			return target, nil
-		}
-		// A whole-library request merged into a scoped job: widen to whole
-		// library (empty scope).
-		ok, err := s.jobs.UpdateScopeIfUnchanged(ctx, target.ID, target.Scope, "")
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, errScopeChanged
-		}
-		target.Scope = ""
+// mergeIntoLemmatize widens the in-flight lemmatize target so it also covers
+// scope. An empty target scope already means whole library, which covers
+// everything: nothing is written then (writing would narrow the full scope).
+func (s *JobService) mergeIntoLemmatize(ctx context.Context, target *indexing.Job, scope JobScope) (*indexing.Job, error) {
+	if target.Scope == "" {
 		return target, nil
 	}
 	var sc JobScope
-	if target.Scope != "" {
-		if err := jsonUnmarshalScope(target.Scope, &sc); err != nil {
-			return nil, fmt.Errorf("lemmatize job %d has unreadable scope %q: %w", target.ID, target.Scope, err)
+	if err := jsonUnmarshalScope(target.Scope, &sc); err != nil {
+		return nil, fmt.Errorf("lemmatize job %d has unreadable scope %q: %w", target.ID, target.Scope, err)
+	}
+	merged := unionScopes(sc, scope)
+	next := ""
+	if !isEmptyScope(merged) {
+		b, err := json.Marshal(merged)
+		if err != nil {
+			return nil, err
 		}
+		next = string(b)
 	}
-	if target.Scope == "" || slices.Contains(sc.VideoIDs, videoID) {
-		return target, nil // whole library / already included: no write
+	if next == target.Scope {
+		return target, nil // already covered: no write
 	}
-	sc.VideoIDs = append(sc.VideoIDs, videoID)
-	if isEmptyScope(sc) {
-		// Defensive: after merging a non-zero videoID the scope cannot be
-		// empty; if it happens the scope parsing went wrong and an empty scope
-		// must not be written back.
-		return nil, fmt.Errorf("lemmatize job %d: merged scope is empty", target.ID)
-	}
-	b, err := json.Marshal(sc)
-	if err != nil {
-		return nil, err
-	}
-	ok, err := s.jobs.UpdateScopeIfUnchanged(ctx, target.ID, target.Scope, string(b))
+	ok, err := s.jobs.UpdateScopeIfUnchanged(ctx, target.ID, target.Scope, next)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, errScopeChanged
 	}
-	target.Scope = string(b)
+	target.Scope = next
 	return target, nil
+}
+
+// unionScopes returns a scope covering both a and b. The runner ANDs
+// directoryIds with videoIds, so two scopes filtering on different dimensions
+// cannot be unioned without narrowing: the result is then the whole library —
+// a wider lemmatize only costs time, a narrower one silently leaves cues
+// without lemmas behind. langs is not read by lemmatize at all, so a scope
+// carrying one is widened for the same reason.
+func unionScopes(a, b JobScope) JobScope {
+	if isEmptyScope(a) || isEmptyScope(b) || len(a.Langs) > 0 || len(b.Langs) > 0 {
+		return JobScope{}
+	}
+	if (len(a.DirectoryIDs) > 0 && len(b.VideoIDs) > 0) ||
+		(len(a.VideoIDs) > 0 && len(b.DirectoryIDs) > 0) {
+		return JobScope{}
+	}
+	out := JobScope{
+		DirectoryIDs: unionInt64(a.DirectoryIDs, b.DirectoryIDs),
+		VideoIDs:     unionInt64(a.VideoIDs, b.VideoIDs),
+	}
+	if isEmptyScope(out) {
+		return JobScope{}
+	}
+	return out
+}
+
+func unionInt64(a, b []int64) []int64 {
+	out := append([]int64(nil), a...)
+	for _, v := range b {
+		if !slices.Contains(out, v) {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // errScopeChanged means the CAS was lost: the target's scope or state changed

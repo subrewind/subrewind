@@ -2,7 +2,7 @@ openapi: 3.1.0
 
 info:
   title: SubRewind API
-  version: 1.3.0
+  version: 1.4.0
   description: |
     The one and only interface definition between the SubRewind server and every client (the single source of truth).
 
@@ -324,9 +324,18 @@ paths:
       tags: [jobs]
       summary: Create a job (scan / rebuild index / rebuild lemma index / backfill lemmas)
       description: |
-        Jobs chain automatically according to the `scan.autoNext` setting: a successful scan creates the index job,
-        and a finished index job creates the lemma index job.
+        Jobs chain automatically according to the `scan.autoNext` setting: a successful scan creates the index job
+        scoped to the same directories, and a finished index job creates a lemma backfill job with that scope —
+        **even when the index job had nothing to import**, so cues left without lemmas by an interrupted run are
+        still caught up.
         A scan that meets an unreachable directory counts as failed: it does not chain, and waits for the user to handle it.
+        `scope.directoryIds` may list several directories; one job then covers all of them.
+
+        A `scan` is idempotent per directory: when a queued or running scan already covers every requested directory,
+        that job is returned (`202`) instead of a second one being queued. A scan of other directories queues behind it
+        (jobs run one at a time). `scan` and `reindex` are not subject to mutual exclusion; the lemma jobs are
+        (`rebuild-lemma` and `lemmatize` conflict with each other, `409`).
+        After a restart, jobs interrupted by the previous process are re-queued automatically with their scope intact.
       requestBody:
         required: true
         content:
@@ -1173,7 +1182,7 @@ components:
 
     MediaDirectory:
       type: object
-      required: [id, path, enabled, indexScope, sortOrder, videoCount, cueCount, createdAt, updatedAt]
+      required: [id, path, enabled, indexScope, sortOrder, videoCount, cueCount, scanState, pendingSets, nullLemmaCues, createdAt, updatedAt]
       properties:
         id: { type: integer, format: int64 }
         path: { type: string, description: Path inside the container }
@@ -1184,6 +1193,25 @@ components:
         sortOrder: { type: integer }
         videoCount: { type: integer }
         cueCount: { type: integer }
+        scanStartedAt: { type: [string, 'null'], format: date-time, description: When a scan was first requested for this directory; null until then }
+        scanCompletedAt: { type: [string, 'null'], format: date-time, description: When a scan last walked this directory to the end; null until then }
+        scanState:
+          type: string
+          enum: [not_started, unfinished, finished]
+          description: |
+            Derived on every read, never stored:
+            `not_started` — no scan was ever requested (`scanStartedAt` is null);
+            `unfinished` — a scan was requested but no scan completed yet, or `pendingSets` / `nullLemmaCues` is above zero;
+            `finished` — a scan completed and nothing is left to do.
+            The client shows "Scan" for `not_started`, "Resume scan" for `unfinished`, and no button for `finished`.
+        pendingSets:
+          type: integer
+          description: Subtitle sets under this directory still waiting to be parsed into cues
+        nullLemmaCues:
+          type: integer
+          description: |
+            Cues of imported target-language sets under this directory that have no lemma data yet.
+            A set whose import failed is not counted: it is terminal and a resume does not retry it.
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
 

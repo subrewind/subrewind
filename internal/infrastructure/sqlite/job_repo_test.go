@@ -297,13 +297,13 @@ func TestMarkRunningAsInterrupted(t *testing.T) {
 			t.Errorf("job %d state = %s, want %s", j.ID, got.State, want)
 		}
 	}
-	// The interrupted jobs are what EnqueueInterrupted lists.
-	list, err := r.EnqueueInterrupted(ctx)
+	// The interrupted jobs are what startup recovery lists to re-queue.
+	list, err := r.ListInterrupted(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(list) != 2 || list[0].ID != jobs[0].ID || list[1].ID != jobs[1].ID {
-		t.Fatalf("EnqueueInterrupted = %+v, want jobs %d,%d", list, jobs[0].ID, jobs[1].ID)
+		t.Fatalf("ListInterrupted = %+v, want jobs %d,%d", list, jobs[0].ID, jobs[1].ID)
 	}
 	// Running it again finds nothing in flight.
 	if n, err := r.MarkRunningAsInterrupted(ctx); err != nil || n != 0 {

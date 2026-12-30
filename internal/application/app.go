@@ -91,6 +91,7 @@ type App struct {
 func (a *App) SetLogger(l *slog.Logger) {
 	a.logger = l
 	a.Users.SetLogger(l)
+	a.Jobs.SetLogger(l)
 	if a.TTS != nil {
 		a.TTS.logger = l
 	}

@@ -5,7 +5,9 @@ package application
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -187,7 +189,21 @@ func (w *Worker) execute(j indexing.Job) {
 		job:  j,
 		jobs: w.jobs,
 	}
-	err = w.runner.Run(ctx, h)
+	// A panic in a runner is a bug, not a data problem: it must not take the
+	// whole process down (the HTTP side would die with it and every other
+	// queued job would be stranded). It is turned into the job's error so the
+	// user sees that this job crashed, the log carries the stack, and the
+	// worker loop carries on. Nothing is retried: the same bug would crash
+	// again, and resume is the user's call.
+	err = func() (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				w.log("job runner panicked", "id", j.ID, "type", j.Type, "panic", p, "stack", string(debug.Stack()))
+				err = fmt.Errorf("job runner panicked: %v", p)
+			}
+		}()
+		return w.runner.Run(ctx, h)
+	}()
 	followUps := append(h.FollowUps(), w.takeDeferred(j.ID)...)
 
 	fin := time.Now().UTC().Format(time.RFC3339Nano)

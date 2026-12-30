@@ -130,7 +130,7 @@ type cueImporter interface {
 
 // lemmatizeQueue queues the lemma catch-up job (production implementation: *JobService).
 type lemmatizeQueue interface {
-	CreateLemmatize(ctx domain.Context, owner domain.OwnerID, videoID int64) (*indexing.Job, error)
+	CreateLemmatize(ctx domain.Context, owner domain.OwnerID, scope JobScope) (*indexing.Job, error)
 }
 
 // CaptureService is the capture use case for online-video subtitles:
@@ -319,7 +319,7 @@ func (s *CaptureService) Capture(ctx context.Context, owner domain.OwnerID, in C
 	}
 
 	if s.jobs != nil {
-		if _, err := s.jobs.CreateLemmatize(ctx, owner, video.ID); err != nil && !errors.Is(err, domain.ErrConflict) {
+		if _, err := s.jobs.CreateLemmatize(ctx, owner, JobScope{VideoIDs: []int64{video.ID}}); err != nil && !errors.Is(err, domain.ErrConflict) {
 			s.logError("online capture stored but lemma catch-up not queued",
 				"owner", int64(owner), "video", video.ID, "set", set.ID, "lang", lang, "err", err)
 		}

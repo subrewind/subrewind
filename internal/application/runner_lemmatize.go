@@ -20,9 +20,9 @@ import (
 const lemmaBatchSize = 500
 
 // runLemmatize is the lemma catch-up job: it only computes lemmas for cues whose
-// lemma_text IS NULL, never clearing or touching existing lemmas. When
-// scope.videoIds is non-empty only those videos' cues are processed; empty means
-// the whole library.
+// lemma_text IS NULL, never clearing or touching existing lemmas. A non-empty
+// scope.directoryIds / scope.videoIds narrows the work to those directories' /
+// videos' cues; an empty scope means the whole library.
 //
 // Differences from rebuild-lemma (both share the same language processor; there
 // is no second lemma implementation):
@@ -61,7 +61,7 @@ func (r *JobRunner) runLemmatize(ctx context.Context, h JobHandle) error {
 		}
 		// Each language takes its own starting identity: identities of
 		// different languages within one job are unrelated.
-		if err := r.lemmatizeLangScoped(ctx, h, string(tag), proc, owner, scope.VideoIDs); err != nil {
+		if err := r.lemmatizeLangScoped(ctx, h, string(tag), proc, owner, scope); err != nil {
 			return err
 		}
 	}
@@ -75,11 +75,11 @@ func (r *JobRunner) runLemmatize(ctx context.Context, h JobHandle) error {
 // lemmatizeLangScoped computes lemmas for one language's pending cues (the
 // single-language stage of lemmatize). The pipeline is exactly the same as
 // lemmatizeLang (tokenize → lemmatize → join preferred lemmas → lemma_json →
-// UpdateLemma); only the fetch differs: scoped to videos, and no whole-library
-// clear is required.
+// UpdateLemma); only the fetch differs: scoped to directories / videos, and no
+// whole-library clear is required.
 func (r *JobRunner) lemmatizeLangScoped(ctx context.Context, h JobHandle, lang string, proc language.Processor,
-	owner domain.OwnerID, videoIDs []int64) error {
-	cs := indexing.CueLemmaScope{Owner: owner, VideoIDs: videoIDs}
+	owner domain.OwnerID, scope JobScope) error {
+	cs := indexing.CueLemmaScope{Owner: owner, VideoIDs: scope.VideoIDs, DirectoryIDs: scope.DirectoryIDs}
 	total, err := r.app.Repos.Cues.CountRemainingLemmaScoped(ctx, lang, cs)
 	if err != nil {
 		return err

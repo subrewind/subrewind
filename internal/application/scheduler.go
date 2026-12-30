@@ -5,6 +5,7 @@ package application
 import (
 	"context"
 	"log/slog"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,11 +115,25 @@ func (s *RescanScheduler) loop() {
 		case <-s.stop:
 			return
 		case <-ticker.C:
-			s.check()
+			s.guard("check", s.check)
 		case <-s.waker:
-			s.refreshPlans(context.Background())
+			s.guard("refreshPlans", func() { s.refreshPlans(context.Background()) })
 		}
 	}
+}
+
+// guard runs one scheduler pass and keeps the loop alive through a panic: the
+// loop has no owner above it, so an unrecovered panic here would take the whole
+// process down. The pass is simply skipped; the next tick comes around.
+func (s *RescanScheduler) guard(what string, fn func()) {
+	defer func() {
+		if p := recover(); p != nil {
+			if s.logger != nil {
+				s.logger.Error("rescan scheduler pass panicked", "pass", what, "panic", p, "stack", string(debug.Stack()))
+			}
+		}
+	}()
+	fn()
 }
 
 // refreshPlans recomputes the trigger plans of every owner (startup / setting

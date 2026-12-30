@@ -99,7 +99,7 @@ func (f *mergeFixture) addCues(t *testing.T, n int) int64 {
 // queue the lemma catch-up for that video.
 func (f *mergeFixture) requestLemmas(t *testing.T, videoID int64) {
 	t.Helper()
-	if _, err := f.jobSvc.CreateLemmatize(context.Background(), 1, videoID); err != nil {
+	if _, err := f.jobSvc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{videoID}}); err != nil {
 		t.Fatalf("CreateLemmatize(video %d): %v", videoID, err)
 	}
 }
@@ -218,14 +218,14 @@ func TestCreateLemmatizeMergesIntoQueuedJob(t *testing.T) {
 	f.worker.Stop() // only queueing is under test: keep the executor from picking it up
 	ctx := context.Background()
 
-	first, err := f.jobSvc.CreateLemmatize(ctx, 1, 10)
+	first, err := f.jobSvc.CreateLemmatize(ctx, 1, JobScope{VideoIDs: []int64{10}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if first.Scope != `{"videoIds":[10]}` {
 		t.Fatalf("scope = %q", first.Scope)
 	}
-	merged, err := f.jobSvc.CreateLemmatize(ctx, 1, 11)
+	merged, err := f.jobSvc.CreateLemmatize(ctx, 1, JobScope{VideoIDs: []int64{11}})
 	if err != nil {
 		t.Fatalf("merge video 11: %v", err)
 	}
@@ -237,17 +237,17 @@ func TestCreateLemmatizeMergesIntoQueuedJob(t *testing.T) {
 		t.Errorf("scope after merge = %q, want %q", merged.Scope, want)
 	}
 	// De-duplication: merging 11 again leaves the scope alone.
-	again, err := f.jobSvc.CreateLemmatize(ctx, 1, 11)
+	again, err := f.jobSvc.CreateLemmatize(ctx, 1, JobScope{VideoIDs: []int64{11}})
 	if err != nil || again.Scope != want {
 		t.Errorf("duplicate merge = %+v (%v), want unchanged scope %q", again, err, want)
 	}
 	// Whole-library merge: the scope widens to whole library (empty scope); later
 	// single-video requests are already covered and write nothing.
-	all, err := f.jobSvc.CreateLemmatize(ctx, 1, 0)
+	all, err := f.jobSvc.CreateLemmatize(ctx, 1, JobScope{})
 	if err != nil || all.Scope != "" {
 		t.Errorf("full merge = %+v (%v), want empty scope", all, err)
 	}
-	after, err := f.jobSvc.CreateLemmatize(ctx, 1, 12)
+	after, err := f.jobSvc.CreateLemmatize(ctx, 1, JobScope{VideoIDs: []int64{12}})
 	if err != nil || after.Scope != "" {
 		t.Errorf("merge into full-scope job = %+v (%v), must stay empty", after, err)
 	}
@@ -277,7 +277,7 @@ func (r *staleRepo) ListActive(ctx context.Context, owner domain.OwnerID, types 
 func TestCreateLemmatizeFallsBackToNewJobWhenTargetFinished(t *testing.T) {
 	f := newMergeFixture(t)
 	f.worker.Stop()
-	done, err := f.jobSvc.CreateLemmatize(context.Background(), 1, 10)
+	done, err := f.jobSvc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{10}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -289,7 +289,7 @@ func TestCreateLemmatizeFallsBackToNewJobWhenTargetFinished(t *testing.T) {
 	// Answer ListActive with the old (running) snapshot: the instant where merge
 	// and finalize interleave.
 	svc := NewJobService(&staleRepo{JobRepository: f.jobs, stale: *done}, domain.RealClock(), f.worker)
-	got, err := svc.CreateLemmatize(context.Background(), 1, 11)
+	got, err := svc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{11}})
 	if err != nil {
 		t.Fatalf("must fall back to creating a new job, got %v", err)
 	}
@@ -367,7 +367,7 @@ func TestMergeIntoJustFinishedJobCreatesNewOne(t *testing.T) {
 	awaitState(t, "job to finish", func() bool {
 		return f.activeLemmatize() == 0
 	})
-	got, err := f.jobSvc.CreateLemmatize(context.Background(), 1, 999)
+	got, err := f.jobSvc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{999}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -444,7 +444,7 @@ func TestRebuildLemmaConflictQueuesFullFallbackAfterItSucceeds(t *testing.T) {
 	// Two requests while the rebuild is running: both only register the
 	// fallback, returning a nil job and no error.
 	for range 2 {
-		got, err := f.jobSvc.CreateLemmatize(context.Background(), 1, 100)
+		got, err := f.jobSvc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{100}})
 		if err != nil || got != nil {
 			t.Fatalf("CreateLemmatize during rebuild = %+v, %v; want nil job, nil err", got, err)
 		}
@@ -459,8 +459,8 @@ func TestRebuildLemmaConflictQueuesFullFallbackAfterItSucceeds(t *testing.T) {
 		return len(jobs) == 1 && allSucceeded(jobs)
 	})
 	jobs := f.listJobs(t, indexing.JobLemmatize)
-	if jobs[0].Scope != "" {
-		t.Errorf("fallback scope = %q, want empty (whole-library lemmatize)", jobs[0].Scope)
+	if jobs[0].Scope != `{"videoIds":[100]}` {
+		t.Errorf("fallback scope = %q, want the requested scope", jobs[0].Scope)
 	}
 }
 
@@ -474,7 +474,7 @@ func TestRebuildLemmaQueuedConflictStillRegistersFallback(t *testing.T) {
 	if active, _ := f.jobs.ListActive(context.Background(), 1, lemmaGroup); len(active) != 1 || active[0].State != indexing.JobQueued {
 		t.Fatalf("precondition: rebuild-lemma must be queued, got %+v", active)
 	}
-	if got, err := f.jobSvc.CreateLemmatize(context.Background(), 1, 100); err != nil || got != nil {
+	if got, err := f.jobSvc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{100}}); err != nil || got != nil {
 		t.Fatalf("CreateLemmatize = %+v, %v; want nil job, nil err", got, err)
 	}
 	f.worker.Wake()
@@ -490,7 +490,7 @@ func TestRebuildLemmaQueuedConflictStillRegistersFallback(t *testing.T) {
 func TestRebuildLemmaFailureDropsFallback(t *testing.T) {
 	runner := &scriptedRunner{rebuildErr: errors.New("language service down")}
 	f := newRebuildFixture(t, runner)
-	if _, err := f.jobSvc.CreateLemmatize(context.Background(), 1, 100); err != nil {
+	if _, err := f.jobSvc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{100}}); err != nil {
 		t.Fatal(err)
 	}
 	if n := len(f.listJobs(t, indexing.JobLemmatize)); n != 0 {
@@ -515,7 +515,7 @@ func TestRebuildLemmaConflictWithoutWorkerIsConflict(t *testing.T) {
 	if _, err := svc.Create(context.Background(), 1, JobCreateInput{Type: indexing.JobRebuildLemma}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.CreateLemmatize(context.Background(), 1, 100); !errors.Is(err, domain.ErrConflict) {
+	if _, err := svc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{100}}); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("err = %v, want ErrConflict when no executor can take the follow-up", err)
 	}
 }
@@ -567,7 +567,7 @@ func TestCatchUpSeesMergeLandingInsideFinalizeWindow(t *testing.T) {
 		t.Fatal("finalize never reached the window")
 	}
 	// The job is still running at this moment: the merge succeeds.
-	merged, err := svc.CreateLemmatize(context.Background(), 1, 2)
+	merged, err := svc.CreateLemmatize(context.Background(), 1, JobScope{VideoIDs: []int64{2}})
 	if err != nil || merged.ID != j.ID || merged.Scope != `{"videoIds":[1,2]}` {
 		t.Fatalf("merge inside the window = %+v, %v; want job %d with scope [1,2]", merged, err, j.ID)
 	}

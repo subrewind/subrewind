@@ -5,9 +5,11 @@ package sqlite
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 
 	"github.com/subrewind/subrewind/internal/domain"
 	"github.com/subrewind/subrewind/internal/domain/library"
+	"github.com/subrewind/subrewind/internal/domain/settings"
 )
 
 // MediaDirectoryRepository implements library.MediaDirectoryRepository.
@@ -29,22 +31,45 @@ func NewMediaDirectoryRepository(db *sql.DB) *MediaDirectoryRepository {
 
 // dirCols lists the stored columns of media_directories; the scan order of List /
 // Get / scanDir matches it (the derived counts are appended after them).
-const dirCols = `id, owner_id, path, host_path_hint, alias, enabled, index_scope, sort_order, created_at, updated_at`
+const dirCols = `id, owner_id, path, host_path_hint, alias, enabled, index_scope, sort_order, created_at, updated_at, scan_started_at, scan_completed_at`
 
 // dirStats are the derived per-directory counts computed at query time: videos
-// directly under the directory, and cues of sets belonging to those videos.
-const dirStats = `,
+// directly under the directory, cues of sets belonging to those videos, and the
+// two unfinished-work counts (sets still pending, cues still without lemmas).
+//
+// The null-lemma count is restricted to the target language: only that language
+// is ever lemmatized (runLemmatize skips every other tag), so counting a cue of
+// another language would keep the directory "unfinished" forever and the resume
+// button would never go away. The target language is read from user_settings
+// here instead of being passed in, so the repository port keeps its shape;
+// COALESCE falls back to the same default settings.LoadMap uses when the row is
+// missing. settings.Validate accepts only "en" for the key, so a stored value
+// can never be empty and turn that fallback into a wrong answer.
+var dirStats = fmt.Sprintf(`,
        (SELECT COUNT(*) FROM videos v WHERE v.directory_id = d.id),
        (SELECT COUNT(*) FROM cues c
           JOIN subtitle_sets s ON s.id = c.set_id
           JOIN videos v2 ON v2.id = s.video_id
-          WHERE v2.directory_id = d.id)`
+          WHERE v2.directory_id = d.id),
+       (SELECT COUNT(*) FROM subtitle_sets s3
+          JOIN videos v3 ON v3.id = s3.video_id
+          WHERE v3.directory_id = d.id AND s3.import_state = 'pending'),
+       (SELECT COUNT(*) FROM cues c4
+          JOIN subtitle_sets s4 ON s4.id = c4.set_id
+          JOIN videos v4 ON v4.id = s4.video_id
+          WHERE v4.directory_id = d.id
+            AND s4.import_state = 'imported'
+            AND c4.lemma_text IS NULL
+            AND s4.lang = COALESCE((SELECT value FROM user_settings us
+                                     WHERE us.owner_id = d.owner_id AND us.key = %q),
+                                   %q))`,
+	string(settings.KeyTargetLanguage), settings.Defaults[settings.KeyTargetLanguage])
 
 // List returns the owner's directories in (sort_order, id) order with the derived
 // statistics filled in.
 func (r *MediaDirectoryRepository) List(ctx domain.Context, owner domain.OwnerID) ([]library.MediaDirectory, error) {
 	rows, err := conn(ctx, r.db).QueryContext(ctx, `
-		SELECT d.id, d.owner_id, d.path, d.host_path_hint, d.alias, d.enabled, d.index_scope, d.sort_order, d.created_at, d.updated_at`+dirStats+`
+		SELECT d.id, d.owner_id, d.path, d.host_path_hint, d.alias, d.enabled, d.index_scope, d.sort_order, d.created_at, d.updated_at, d.scan_started_at, d.scan_completed_at`+dirStats+`
 		FROM media_directories d
 		WHERE d.owner_id = ?
 		ORDER BY d.sort_order, d.id`, int64(owner))
@@ -67,7 +92,7 @@ func (r *MediaDirectoryRepository) List(ctx domain.Context, owner domain.OwnerID
 // absent or owned by somebody else.
 func (r *MediaDirectoryRepository) Get(ctx domain.Context, owner domain.OwnerID, id int64) (*library.MediaDirectory, error) {
 	row := conn(ctx, r.db).QueryRowContext(ctx, `
-		SELECT d.id, d.owner_id, d.path, d.host_path_hint, d.alias, d.enabled, d.index_scope, d.sort_order, d.created_at, d.updated_at`+dirStats+`
+		SELECT d.id, d.owner_id, d.path, d.host_path_hint, d.alias, d.enabled, d.index_scope, d.sort_order, d.created_at, d.updated_at, d.scan_started_at, d.scan_completed_at`+dirStats+`
 		FROM media_directories d
 		WHERE d.id = ? AND d.owner_id = ?`, id, int64(owner))
 	return scanDirWithStats(row)
@@ -101,13 +126,17 @@ func (r *MediaDirectoryRepository) Create(ctx domain.Context, d *library.MediaDi
 	return err
 }
 
-// Update writes the editable columns back; path is immutable (it is the identity
-// the user registered) and the derived counts are not stored.
+// Update writes the mutable columns back — the user-editable ones plus the two
+// scan timestamps, so the aggregate has a single write entry and no per-column
+// update method. Path is immutable (it is the identity the user registered) and
+// the derived counts are not stored.
 func (r *MediaDirectoryRepository) Update(ctx domain.Context, d *library.MediaDirectory) error {
 	_, err := conn(ctx, r.db).ExecContext(ctx, `UPDATE media_directories SET
-		host_path_hint=?, alias=?, enabled=?, index_scope=?, sort_order=?, updated_at=? WHERE id=? AND owner_id=?`,
+		host_path_hint=?, alias=?, enabled=?, index_scope=?, sort_order=?, updated_at=?,
+		scan_started_at=?, scan_completed_at=? WHERE id=? AND owner_id=?`,
 		nullStr(d.HostPathHint), nullStr(d.Alias), boolInt(d.Enabled), boolInt(d.IndexScope),
-		d.SortOrder, d.UpdatedAt, d.ID, int64(d.OwnerID))
+		d.SortOrder, d.UpdatedAt, nullStr(d.ScanStartedAt), nullStr(d.ScanCompletedAt),
+		d.ID, int64(d.OwnerID))
 	return err
 }
 
@@ -120,8 +149,9 @@ func (r *MediaDirectoryRepository) Delete(ctx domain.Context, owner domain.Owner
 
 func scanDir(row interface{ Scan(...any) error }) (*library.MediaDirectory, error) {
 	var d library.MediaDirectory
-	var hostPath, alias sql.NullString
-	err := row.Scan(&d.ID, (*int64)(&d.OwnerID), &d.Path, &hostPath, &alias, &d.Enabled, &d.IndexScope, &d.SortOrder, &d.CreatedAt, &d.UpdatedAt)
+	var hostPath, alias, scanStarted, scanCompleted sql.NullString
+	err := row.Scan(&d.ID, (*int64)(&d.OwnerID), &d.Path, &hostPath, &alias, &d.Enabled, &d.IndexScope,
+		&d.SortOrder, &d.CreatedAt, &d.UpdatedAt, &scanStarted, &scanCompleted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
@@ -130,16 +160,19 @@ func scanDir(row interface{ Scan(...any) error }) (*library.MediaDirectory, erro
 	}
 	d.HostPathHint = hostPath.String
 	d.Alias = alias.String
+	d.ScanStartedAt = scanStarted.String
+	d.ScanCompletedAt = scanCompleted.String
 	return &d, nil
 }
 
-// scanDirWithStats reads a directory row followed by the two derived counts of
+// scanDirWithStats reads a directory row followed by the four derived counts of
 // dirStats; a *sql.Row that matches nothing yields domain.ErrNotFound.
 func scanDirWithStats(row interface{ Scan(...any) error }) (*library.MediaDirectory, error) {
 	var d library.MediaDirectory
-	var hostPath, alias sql.NullString
+	var hostPath, alias, scanStarted, scanCompleted sql.NullString
 	err := row.Scan(&d.ID, (*int64)(&d.OwnerID), &d.Path, &hostPath, &alias, &d.Enabled, &d.IndexScope,
-		&d.SortOrder, &d.CreatedAt, &d.UpdatedAt, &d.VideoCount, &d.CueCount)
+		&d.SortOrder, &d.CreatedAt, &d.UpdatedAt, &scanStarted, &scanCompleted,
+		&d.VideoCount, &d.CueCount, &d.PendingSets, &d.NullLemmaCues)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, domain.ErrNotFound
 	}
@@ -148,6 +181,8 @@ func scanDirWithStats(row interface{ Scan(...any) error }) (*library.MediaDirect
 	}
 	d.HostPathHint = hostPath.String
 	d.Alias = alias.String
+	d.ScanStartedAt = scanStarted.String
+	d.ScanCompletedAt = scanCompleted.String
 	return &d, nil
 }
 
