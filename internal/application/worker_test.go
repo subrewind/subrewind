@@ -199,19 +199,6 @@ func (d *listOnlyDirs) Update(ctx context.Context, dir *library.MediaDirectory) 
 	return domain.ErrNotFound
 }
 
-// get returns a copy of the stored directory (nil when absent).
-func (d *listOnlyDirs) get(id int64) *library.MediaDirectory {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for i := range d.dirs {
-		if d.dirs[i].ID == id {
-			c := d.dirs[i]
-			return &c
-		}
-	}
-	return nil
-}
-
 // passthroughTx is a TxManager that opens no transaction: the in-memory
 // repositories have none to open, so fn runs directly. Production wiring must
 // use the real implementation (sqlite.TxManager) — this serves only test
