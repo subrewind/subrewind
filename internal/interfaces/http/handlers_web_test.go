@@ -3,6 +3,7 @@
 package httpx
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"net/http"
@@ -25,6 +26,18 @@ const testIndexHTML = `<!doctype html>
 <script type="module" crossorigin src="/assets/index-abc123.js"></script>
 </head><body><div id="root"></div></body></html>`
 
+// testFaviconPNG is a minimal valid 1x1 RGBA PNG: ServeContent infers the MIME
+// type from the file name, but the bytes are real so a reader that inspects
+// them is not misled.
+var testFaviconPNG = []byte{
+	0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, // signature
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, // IHDR
+	0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+	0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, // IDAT
+	0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d,
+	0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82, // IEND
+}
+
 // writeWebDist builds a mini web client directory: index.html, one hashed
 // chunk, the favicon, and a nested directory under assets (to prove a
 // directory is never served). Returns the directory.
@@ -34,13 +47,13 @@ func writeWebDist(t *testing.T) string {
 	if err := os.MkdirAll(filepath.Join(dir, "assets", "nested"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	files := map[string]string{
-		"index.html":             testIndexHTML,
-		"assets/index-abc123.js": "console.log('chunk')",
-		"favicon.svg":            `<svg xmlns="http://www.w3.org/2000/svg"/>`,
+	files := map[string][]byte{
+		"index.html":             []byte(testIndexHTML),
+		"assets/index-abc123.js": []byte("console.log('chunk')"),
+		"favicon.png":            testFaviconPNG,
 	}
 	for name, body := range files {
-		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte(body), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), body, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -71,7 +84,7 @@ func request(t *testing.T, s *Server, method, path string) *httptest.ResponseRec
 // 404 rather than chi's plain text, exactly like an unknown API path.
 func TestWebRoutesAnswer404WhenHostingOff(t *testing.T) {
 	s, _ := newTestServer(t)
-	for _, p := range []string{"/", "/grammar", "/settings", "/online-videos", "/player/42", "/favicon.svg", "/assets/index-abc123.js"} {
+	for _, p := range []string{"/", "/grammar", "/settings", "/online-videos", "/player/42", "/favicon.png", "/assets/index-abc123.js"} {
 		rec := request(t, s, http.MethodGet, p)
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("GET %s with hosting off = %d, want 404", p, rec.Code)
@@ -135,12 +148,15 @@ func TestWebStaticFiles(t *testing.T) {
 		t.Errorf("chunk carries a CSP: %q", got)
 	}
 
-	rec = request(t, s, http.MethodGet, "/favicon.svg")
+	rec = request(t, s, http.MethodGet, "/favicon.png")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET favicon = %d, want 200", rec.Code)
 	}
-	if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "image/svg+xml") {
-		t.Errorf("favicon Content-Type = %q, want image/svg+xml", got)
+	if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, "image/png") {
+		t.Errorf("favicon Content-Type = %q, want image/png", got)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), testFaviconPNG) {
+		t.Errorf("favicon body = %d bytes, want the %d fixture bytes verbatim", rec.Body.Len(), len(testFaviconPNG))
 	}
 	if got := rec.Header().Get("Cache-Control"); got != webPageCacheControl {
 		t.Errorf("favicon Cache-Control = %q, want %q", got, webPageCacheControl)

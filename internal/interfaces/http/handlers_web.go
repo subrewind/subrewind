@@ -33,7 +33,7 @@ import (
 // fixed name, so they are listed rather than served from a catch-all: the
 // catch-all would have to fall back to index.html for unknown paths, and an
 // unknown path must keep answering the contract's JSON 404 (route_errors_test).
-var webStaticPaths = []string{"/favicon.svg"}
+var webStaticPaths = []string{"/favicon.png"}
 
 // webPagePaths are the client's routes (src/app/PageKeeper.tsx). A GET on any
 // of them answers index.html; anything else under / stays a JSON 404, so a
@@ -145,7 +145,7 @@ func (s *Server) handleWebPage(w http.ResponseWriter, r *http.Request) error {
 
 // handleWebFile serves the static file at the request path, which is also
 // its path relative to the web dir (the client is built with absolute
-// /assets/… and /favicon.svg URLs, so no prefix stripping is needed).
+// /assets/… and /favicon.png URLs, so no prefix stripping is needed).
 func (s *Server) handleWebFile(w http.ResponseWriter, r *http.Request) error {
 	return s.serveWebFile(w, r, strings.TrimPrefix(r.URL.Path, "/"))
 }
@@ -185,9 +185,8 @@ func (s *Server) serveWebFile(w http.ResponseWriter, r *http.Request, name strin
 	} else {
 		h.Set("Cache-Control", webPageCacheControl)
 	}
-	// The framing and script policies only concern the document: a chunk or an
-	// SVG carries no scripts of its own, and an SVG served inline is covered
-	// by the document's policy in practice.
+	// The framing and script policies only concern the document: a chunk or a
+	// PNG carries no scripts of its own, so neither needs the document policy.
 	if strings.HasSuffix(st.Name(), ".html") {
 		h.Set("Content-Security-Policy", s.webCSP)
 		h.Set("X-Frame-Options", "DENY")
