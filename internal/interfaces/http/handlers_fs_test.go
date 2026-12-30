@@ -9,16 +9,16 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/subrewind/subrewind/internal/domain/library"
 )
 
-// useBrowseRoot points the picker at a temporary root, the only place its
-// tests may browse; nothing on the machine's real home or /Volumes is touched.
+// useBrowseRoot points the picker at a temporary root and confines it there
+// (the container mode, SUBREWIND_BROWSABLE_ROOTS set): the root is the only
+// place these tests may browse, so nothing on the machine's real home or
+// /Volumes is touched.
 func useBrowseRoot(t *testing.T, s *Server) string {
 	t.Helper()
 	root := t.TempDir()
-	s.app.SetFsBrowse([]library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
+	s.app.SetFsBrowse(nil, []string{root})
 	return root
 }
 
@@ -49,7 +49,9 @@ func TestFsRootsEmptyBeforeAnyDirectory(t *testing.T) {
 	}
 }
 
-// A registered directory is the first root, flagged as registered.
+// A registered directory is the first root, flagged as registered, ahead of
+// the configured root; registering it does not make it a boundary (the picker
+// stays confined to the configured root).
 func TestFsRootsAfterRegister(t *testing.T) {
 	s, _ := newTestServer(t)
 	token := bootstrapAndLogin(t, s)
@@ -65,15 +67,47 @@ func TestFsRootsAfterRegister(t *testing.T) {
 	_, body := doJSON(t, s.router, "GET", "/api/v1/fs/roots", token, nil, nil, nil)
 	items, _ := body["items"].([]any)
 	if len(items) != 2 {
-		t.Fatalf("items = %v, want [registered, candidate]", items)
+		t.Fatalf("items = %v, want [registered, configured]", items)
 	}
 	first, _ := items[0].(map[string]any)
 	if first["path"] != sub || first["kind"] != "registered" || first["registered"] != true || first["label"] != "show" {
 		t.Errorf("first root = %v", first)
 	}
 	second, _ := items[1].(map[string]any)
-	if second["path"] != root || second["kind"] != "movies" || second["registered"] != false {
+	if second["path"] != root || second["kind"] != "configured" || second["registered"] != false {
 		t.Errorf("second root = %v", second)
+	}
+}
+
+// Unconfined (bare metal): a registered directory outside any starting point
+// does not confine anything — its parent is browsable, which is how the user
+// reaches its siblings to add another show.
+func TestFsBrowseUnconfinedReachesParentOfRegisteredDirectory(t *testing.T) {
+	s, _ := newTestServer(t)
+	token := bootstrapAndLogin(t, s)
+	base := t.TempDir()
+	show := filepath.Join(base, "tv", "show")
+	if err := os.MkdirAll(show, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(base, "tv", "other"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s.app.SetFsBrowse(nil, nil)
+	rec, _ := doJSON(t, s.router, "POST", "/api/v1/media-directories", token, map[string]any{"path": show}, nil, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("register: %d", rec.Code)
+	}
+	code, body := browseGet(t, s, token, filepath.Join(base, "tv"))
+	if *code != http.StatusOK {
+		t.Fatalf("browse parent: %d (body %v)", *code, body)
+	}
+	if body["parentPath"] != base {
+		t.Errorf("parentPath = %v, want %v (a starting point is not a boundary)", body["parentPath"], base)
+	}
+	names := entryFieldStrings(body, "name")
+	if len(names) != 2 || names[0] != "other" || names[1] != "show" {
+		t.Errorf("entries = %v, want [other show]", names)
 	}
 }
 

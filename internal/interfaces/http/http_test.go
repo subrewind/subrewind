@@ -129,7 +129,7 @@ func newTestServerWithDBAndCORS(t *testing.T, clock domain.Clock, corsOrigins []
 	// work (empty roots, nothing browsable) without touching the machine's real
 	// ~/Movies or /Volumes. Tests that need a root call SetFsBrowse again with
 	// a temporary directory.
-	app.SetFsBrowse(nil)
+	app.SetFsBrowse(nil, nil)
 	var ownerID int64
 	if authDisabledOverride {
 		admin, err := app.Users.EnsureAdmin(context.Background())

@@ -31,9 +31,23 @@ const maxPathBytes = 4096
 // (Roots) and one listing (Browse). It uses the file system directly, like
 // DirectoryService.Create and scanDirectory — there is no file-system port
 // because there is no second implementation.
+//
+// The boundary is a deployment fact, not a user fact. When the deployment
+// configures SUBREWIND_BROWSABLE_ROOTS (confined = true, the container image
+// does this with /media) the picker may reach those roots and what lies below
+// them, and nothing else. When it does not (bare metal) the picker is not
+// confined: any directory the server process can read may be listed, which is
+// the only workable setting on a machine whose media sits on an automount
+// (/mnt/nas) or any other place the well-known locations do not cover.
+// Registered media directories never define the boundary in either mode: the
+// picker exists to add a directory, and a new one is usually a sibling or a
+// cousin of the registered ones, not inside them. Registered paths are only
+// flagged in the answers.
 type FsBrowseService struct {
 	dirs       fsDirLister
 	candidates []library.BrowseCandidate
+	roots      []string
+	confined   bool
 }
 
 // fsDirLister is the directory list the picker needs; *DirectoryService's
@@ -44,9 +58,16 @@ type fsDirLister interface {
 
 // NewFsBrowseService builds the picker. candidates are the well-known locations
 // probed on this server (DefaultBrowseCandidates in production; tests inject
-// their own temporary directories).
-func NewFsBrowseService(dirs fsDirLister, candidates []library.BrowseCandidate) *FsBrowseService {
-	return &FsBrowseService{dirs: dirs, candidates: candidates}
+// their own temporary directories); they are starting points only. roots is
+// SUBREWIND_BROWSABLE_ROOTS: non-empty confines the picker to those directories
+// and switches the starting points to them; empty leaves the picker unconfined.
+func NewFsBrowseService(dirs fsDirLister, candidates []library.BrowseCandidate, roots []string) *FsBrowseService {
+	return &FsBrowseService{
+		dirs:       dirs,
+		candidates: candidates,
+		roots:      roots,
+		confined:   len(roots) > 0,
+	}
 }
 
 // DefaultBrowseCandidates lists the well-known media locations on this server:
@@ -80,18 +101,21 @@ func DefaultBrowseCandidates() []library.BrowseCandidate {
 	return out
 }
 
-// Roots lists the picker's starting points: the owner's registered directories
-// first (in their sort order), then the existing candidates by kind and path.
+// Roots lists the picker's starting points. Confined: the configured roots,
+// each stat'ed (a configured root that does not exist is dropped — it cannot
+// be entered, and an entry that answers 404 would only mislead). Unconfined:
+// the existing well-known candidates by kind and path. In both modes the
+// owner's registered directories are listed first, flagged registered, because
+// they are where the user has been; they are starting points, not boundaries.
 // A path that is both registered and a candidate appears once, as registered.
-// The list may be empty — nothing registered and no candidate on this machine —
-// which is a valid answer: the user types the path by hand then.
+// The list may be empty, which is a valid answer: the user types the path.
 func (s *FsBrowseService) Roots(ctx domain.Context, owner domain.OwnerID) ([]library.BrowseRoot, error) {
 	dirs, err := s.dirs.List(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]library.BrowseRoot, 0, len(dirs)+len(s.candidates))
-	seen := make(map[string]bool, len(dirs)+len(s.candidates))
+	out := make([]library.BrowseRoot, 0, len(dirs)+len(s.candidates)+len(s.roots))
+	seen := make(map[string]bool, len(out))
 	for i := range dirs {
 		p := library.CleanAbsolute(string(dirs[i].Path))
 		if seen[p] {
@@ -104,6 +128,24 @@ func (s *FsBrowseService) Roots(ctx domain.Context, owner domain.OwnerID) ([]lib
 			Label:      filepath.Base(p),
 			Registered: true,
 		})
+	}
+
+	if s.confined {
+		for _, r := range s.roots {
+			p := library.CleanAbsolute(r)
+			if seen[p] {
+				continue
+			}
+			// A configured root is stat'ed unlike a /Volumes candidate: the
+			// operator named it explicitly, so a dead one is worth one stat to
+			// leave out rather than show as a starting point that cannot open.
+			if info, err := os.Stat(p); err != nil || !info.IsDir() {
+				continue
+			}
+			seen[p] = true
+			out = append(out, library.BrowseRoot{Path: p, Kind: library.RootKindConfigured, Label: filepath.Base(p)})
+		}
+		return out, nil
 	}
 
 	cands := make([]library.BrowseCandidate, len(s.candidates))
@@ -136,14 +178,20 @@ func (s *FsBrowseService) Roots(ctx domain.Context, owner domain.OwnerID) ([]lib
 	return out, nil
 }
 
-// Browse lists the sub-directories of rawPath. rawPath must be absolute and,
-// after cleaning, be one of the browsable roots (the owner's directories plus
-// the candidates, all of them) or lie below one — anything else is
-// ForbiddenBecause. The cleaning here is for the check and the echo only;
-// nothing is stored. A path inside a root that does not exist is ErrNotFound,
-// one that names a file is invalid, one the process may not read is forbidden.
-// Hidden entries and symbolic links are never listed, matching what a scan
-// would skip.
+// Browse lists the sub-directories of rawPath. rawPath must be absolute; after
+// cleaning, a confined picker refuses anything outside its configured roots
+// (ForbiddenBecause) while an unconfined one accepts every path. The cleaning
+// here is for the check and the echo only; nothing is stored. A path that does
+// not exist is ErrNotFound, one that names a file is invalid, one the process
+// may not read is forbidden. Hidden entries and symbolic links are never
+// listed, matching what a scan would skip.
+//
+// ParentPath is the parent directory whenever there is one (every path except
+// the file system root), regardless of the starting points: going up from a
+// starting point is how the user reaches its siblings, which is the whole
+// point of the picker. In confined mode the parent is inside the same root
+// whenever the path is below it, so it needs no check of its own; the parent
+// of a root itself is outside, and the client hides "go up" there.
 func (s *FsBrowseService) Browse(ctx domain.Context, owner domain.OwnerID, rawPath string) (*library.BrowseResult, error) {
 	if rawPath == "" {
 		return nil, domain.ErrInvalid
@@ -156,22 +204,17 @@ func (s *FsBrowseService) Browse(ctx domain.Context, owner domain.OwnerID, rawPa
 	}
 	path := library.CleanAbsolute(rawPath)
 
+	if s.confined && library.WithinAny(s.roots, path) == "" {
+		return nil, domain.ForbiddenBecause("path is outside the browsable roots")
+	}
+
 	dirs, err := s.dirs.List(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
-	roots := make([]string, 0, len(dirs)+len(s.candidates))
 	registered := make(map[string]bool, len(dirs))
 	for i := range dirs {
-		p := library.CleanAbsolute(string(dirs[i].Path))
-		roots = append(roots, p)
-		registered[p] = true
-	}
-	for _, c := range s.candidates {
-		roots = append(roots, library.CleanAbsolute(c.Path))
-	}
-	if library.WithinAny(roots, path) == "" {
-		return nil, domain.ForbiddenBecause("path is outside the browsable roots")
+		registered[library.CleanAbsolute(string(dirs[i].Path))] = true
 	}
 
 	// Stat follows symbolic links on purpose: a root that is a link must be
@@ -203,10 +246,13 @@ func (s *FsBrowseService) Browse(ctx domain.Context, owner domain.OwnerID, rawPa
 	// os.ReadDir already sorts by name; sorting again keeps that a property of
 	// this function rather than of the file system.
 	sort.Slice(out.Entries, func(i, j int) bool { return out.Entries[i].Name < out.Entries[j].Name })
-	if library.WithinAny(roots, path) != path {
-		// Below a root, not a root: the parent is inside the same root (Clean
-		// is closed under Dir), so it needs no check of its own.
-		out.ParentPath = filepath.Dir(path)
+	// "Go up" is offered unless there is nowhere to go: the file system root
+	// (Dir("/") == "/"), or a configured root in confined mode — its parent is
+	// outside the boundary and would answer 403. The client disables the
+	// control on an empty parent.
+	atConfinedRoot := s.confined && library.WithinAny(s.roots, path) == path
+	if parent := filepath.Dir(path); parent != path && !atConfinedRoot {
+		out.ParentPath = parent
 	}
 	return out, nil
 }

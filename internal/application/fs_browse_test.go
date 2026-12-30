@@ -55,11 +55,33 @@ func rootPaths(roots []library.BrowseRoot) []string {
 	return paths
 }
 
-// Nothing registered and no candidate: an empty list, not an error — the page
-// then asks for the path by hand.
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// unconfined is the bare-metal picker: starting points only, no boundary.
+func unconfined(lister *browseDirLister, cands ...library.BrowseCandidate) *FsBrowseService {
+	return NewFsBrowseService(lister, cands, nil)
+}
+
+// confined is the container picker: the configured roots are the boundary and
+// the only starting points besides registered directories.
+func confined(lister *browseDirLister, roots ...string) *FsBrowseService {
+	return NewFsBrowseService(lister, nil, roots)
+}
+
+// ---- starting points -------------------------------------------------------
+
 func TestFsBrowseRootsEmptyWhenNothingRegisteredAndNoCandidates(t *testing.T) {
-	svc := NewFsBrowseService(&browseDirLister{}, nil)
-	roots, err := svc.Roots(context.Background(), 1)
+	roots, err := unconfined(&browseDirLister{}).Roots(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,11 +95,11 @@ func TestFsBrowseRootsListsExistingCandidates(t *testing.T) {
 	movies := mkdirAll(t, base, "Movies")
 	media := filepath.Join(base, "Media") // does not exist
 	downloads := mkdirAll(t, base, "Downloads")
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{
-		{Path: downloads, Kind: library.RootKindDownloads},
-		{Path: media, Kind: library.RootKindMedia},
-		{Path: movies, Kind: library.RootKindMovies},
-	})
+	svc := unconfined(&browseDirLister{},
+		library.BrowseCandidate{Path: downloads, Kind: library.RootKindDownloads},
+		library.BrowseCandidate{Path: media, Kind: library.RootKindMedia},
+		library.BrowseCandidate{Path: movies, Kind: library.RootKindMovies},
+	)
 	roots, err := svc.Roots(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
@@ -92,33 +114,14 @@ func TestFsBrowseRootsListsExistingCandidates(t *testing.T) {
 	}
 }
 
-// A registered directory that is also a candidate is listed once, as the
-// registered entry (it comes first and carries the flag the client shows).
-func TestFsBrowseRootsDeduplicatesRegisteredCandidate(t *testing.T) {
-	movies := mkdirAll(t, t.TempDir(), "Movies")
-	svc := NewFsBrowseService(
-		&browseDirLister{paths: []library.MediaPath{library.MediaPath(movies)}},
-		[]library.BrowseCandidate{{Path: movies, Kind: library.RootKindMovies}},
-	)
-	roots, err := svc.Roots(context.Background(), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(roots) != 1 {
-		t.Fatalf("roots = %v, want exactly one", rootPaths(roots))
-	}
-	if roots[0].Kind != library.RootKindRegistered || !roots[0].Registered {
-		t.Errorf("root = %+v, want registered kind and flag", roots[0])
-	}
-}
-
-func TestFsBrowseRootsPutsRegisteredFirst(t *testing.T) {
+// Registered directories are starting points, listed first and flagged — not
+// boundaries. A candidate with the same path appears once, as registered.
+func TestFsBrowseRootsPutsRegisteredFirstAndDeduplicates(t *testing.T) {
 	base := t.TempDir()
 	a := mkdirAll(t, base, "a")
 	b := mkdirAll(t, base, "b")
-	svc := NewFsBrowseService(
-		&browseDirLister{paths: []library.MediaPath{library.MediaPath(b), library.MediaPath(a)}},
-		[]library.BrowseCandidate{{Path: a, Kind: library.RootKindMedia}},
+	svc := unconfined(&browseDirLister{paths: []library.MediaPath{library.MediaPath(b), library.MediaPath(a)}},
+		library.BrowseCandidate{Path: a, Kind: library.RootKindMedia},
 	)
 	roots, err := svc.Roots(context.Background(), 1)
 	if err != nil {
@@ -128,6 +131,11 @@ func TestFsBrowseRootsPutsRegisteredFirst(t *testing.T) {
 	if got := rootPaths(roots); !equalStrings(got, want) {
 		t.Fatalf("roots = %v, want %v (registered in list order, candidate deduplicated)", got, want)
 	}
+	for _, r := range roots[:2] {
+		if r.Kind != library.RootKindRegistered || !r.Registered {
+			t.Errorf("root %+v must be registered kind and flagged", r)
+		}
+	}
 }
 
 func TestFsBrowseRootsSkipsNonDirectoryCandidate(t *testing.T) {
@@ -136,8 +144,7 @@ func TestFsBrowseRootsSkipsNonDirectoryCandidate(t *testing.T) {
 	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: file, Kind: library.RootKindMovies}})
-	roots, err := svc.Roots(context.Background(), 1)
+	roots, err := unconfined(&browseDirLister{}, library.BrowseCandidate{Path: file, Kind: library.RootKindMovies}).Roots(context.Background(), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,54 +153,146 @@ func TestFsBrowseRootsSkipsNonDirectoryCandidate(t *testing.T) {
 	}
 }
 
-// The security property: from a root one may go down, never up or sideways.
-func TestFsBrowseDescendsOnlyBelowRoot(t *testing.T) {
+// Confined: the configured roots are the starting points, as kind=configured;
+// a configured root that does not exist is left out; registered directories
+// still come first.
+func TestFsBrowseRootsConfinedListsConfiguredRoots(t *testing.T) {
+	base := t.TempDir()
+	media := mkdirAll(t, base, "media")
+	reg := mkdirAll(t, base, "elsewhere", "registered")
+	svc := confined(&browseDirLister{paths: []library.MediaPath{library.MediaPath(reg)}},
+		media, filepath.Join(base, "gone"))
+	roots, err := svc.Roots(context.Background(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := rootPaths(roots), []string{reg, media}; !equalStrings(got, want) {
+		t.Fatalf("roots = %v, want %v", got, want)
+	}
+	if roots[1].Kind != library.RootKindConfigured || roots[1].Label != "media" {
+		t.Errorf("configured root = %+v", roots[1])
+	}
+}
+
+// ---- the boundary ----------------------------------------------------------
+
+// The security property of a confined picker: from a root one may go down,
+// never up or sideways.
+func TestFsBrowseConfinedDescendsOnlyBelowRoot(t *testing.T) {
 	base := t.TempDir()
 	root := mkdirAll(t, base, "root", "sub")
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
+	svc := confined(&browseDirLister{}, root)
+	ctx := context.Background()
 
-	if _, err := svc.Browse(context.Background(), 1, root); err != nil {
+	if _, err := svc.Browse(ctx, 1, root); err != nil {
 		t.Fatalf("browse root: %v", err)
 	}
-	for _, p := range []string{filepath.Dir(root), base} {
-		_, err := svc.Browse(context.Background(), 1, p)
+	for _, p := range []string{filepath.Dir(root), base, "/"} {
+		_, err := svc.Browse(ctx, 1, p)
 		if !errors.Is(err, domain.ErrForbidden) {
 			t.Errorf("browse %q: err = %v, want ErrForbidden", p, err)
 		}
 	}
 }
 
-// A registered directory is a root of its own; no candidate needed.
-func TestFsBrowseAcceptsRegisteredSubdirectory(t *testing.T) {
-	base := t.TempDir()
-	root := mkdirAll(t, base, "lib")
-	mkdirAll(t, root, "show", "season")
-	svc := NewFsBrowseService(
-		&browseDirLister{paths: []library.MediaPath{library.MediaPath(root)}},
-		nil,
-	)
-	res, err := svc.Browse(context.Background(), 1, filepath.Join(root, "show"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := entryNames(res); !equalStrings(got, []string{"season"}) {
-		t.Errorf("entries = %v, want [season]", got)
-	}
-}
-
-func TestFsBrowseRejectsDotDotEscape(t *testing.T) {
+func TestFsBrowseConfinedRejectsDotDotEscape(t *testing.T) {
 	base := t.TempDir()
 	root := mkdirAll(t, base, "root")
 	mkdirAll(t, base, "sibling")
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
+	svc := confined(&browseDirLister{}, root)
 	_, err := svc.Browse(context.Background(), 1, filepath.Join(root, "..", "sibling"))
 	if !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("err = %v, want ErrForbidden", err)
 	}
 }
 
+// A registered directory does not widen a confined picker.
+func TestFsBrowseConfinedIgnoresRegisteredDirectoriesAsRoots(t *testing.T) {
+	base := t.TempDir()
+	root := mkdirAll(t, base, "root")
+	reg := mkdirAll(t, base, "outside")
+	svc := confined(&browseDirLister{paths: []library.MediaPath{library.MediaPath(reg)}}, root)
+	_, err := svc.Browse(context.Background(), 1, reg)
+	if !errors.Is(err, domain.ErrForbidden) {
+		t.Fatalf("browse registered dir outside roots: err = %v, want ErrForbidden", err)
+	}
+}
+
+// Unconfined (bare metal): any absolute path is accepted, in particular the
+// parent of a registered directory — the place a sibling show lives.
+func TestFsBrowseUnconfinedAcceptsAnyAbsolutePath(t *testing.T) {
+	base := t.TempDir()
+	reg := mkdirAll(t, base, "tv", "show")
+	mkdirAll(t, base, "tv", "other show")
+	svc := unconfined(&browseDirLister{paths: []library.MediaPath{library.MediaPath(reg)}})
+	res, err := svc.Browse(context.Background(), 1, filepath.Dir(reg))
+	if err != nil {
+		t.Fatalf("browse parent of registered dir: %v", err)
+	}
+	if got := entryNames(res); !equalStrings(got, []string{"other show", "show"}) {
+		t.Errorf("entries = %v, want [other show show]", got)
+	}
+	// The registered child is flagged, the sibling is not.
+	for _, e := range res.Entries {
+		if want := e.Name == "show"; e.Registered != want {
+			t.Errorf("%s: registered = %v, want %v", e.Name, e.Registered, want)
+		}
+	}
+}
+
+// ---- parent ----------------------------------------------------------------
+
+func TestFsBrowseParentPathEmptyAtConfinedRootAndAtFilesystemRoot(t *testing.T) {
+	base := t.TempDir()
+	root := mkdirAll(t, base, "root")
+	mkdirAll(t, root, "sub")
+	svc := confined(&browseDirLister{}, root)
+	ctx := context.Background()
+
+	atRoot, err := svc.Browse(ctx, 1, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if atRoot.ParentPath != "" {
+		t.Errorf("at confined root: parent = %q, want empty (its parent is outside)", atRoot.ParentPath)
+	}
+	below, err := svc.Browse(ctx, 1, filepath.Join(root, "sub"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if below.ParentPath != root {
+		t.Errorf("below root: parent = %q, want %q", below.ParentPath, root)
+	}
+
+	// Unconfined: a starting point has a parent (going up is how one reaches
+	// siblings); only the file system root has none.
+	if _, err := os.Stat("/"); err != nil {
+		t.Skip("no file system root here")
+	}
+	top, err := unconfined(&browseDirLister{}).Browse(ctx, 1, "/")
+	if err != nil {
+		t.Skipf("cannot list /: %v", err)
+	}
+	if top.ParentPath != "" {
+		t.Errorf("at /: parent = %q, want empty", top.ParentPath)
+	}
+}
+
+func TestFsBrowseTreatsTrailingSlashAsRoot(t *testing.T) {
+	root := mkdirAll(t, t.TempDir(), "root")
+	res, err := confined(&browseDirLister{}, root).Browse(context.Background(), 1, root+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Path != root || res.ParentPath != "" {
+		t.Errorf("path/parent = %q/%q, want %q/\"\"", res.Path, res.ParentPath, root)
+	}
+}
+
+// ---- input validation and file-system answers -------------------------------
+
 func TestFsBrowseRejectsRelativeAndEmpty(t *testing.T) {
-	svc := NewFsBrowseService(&browseDirLister{}, nil)
+	svc := unconfined(&browseDirLister{})
 	if _, err := svc.Browse(context.Background(), 1, ""); !errors.Is(err, domain.ErrInvalid) {
 		t.Errorf("empty path: err = %v, want ErrInvalid", err)
 	}
@@ -204,12 +303,13 @@ func TestFsBrowseRejectsRelativeAndEmpty(t *testing.T) {
 }
 
 func TestFsBrowseNotFoundAndNotDirectory(t *testing.T) {
-	root := mkdirAll(t, t.TempDir(), "root")
+	base := t.TempDir()
+	root := mkdirAll(t, base, "root")
 	file := filepath.Join(root, "file.txt")
 	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
+	svc := confined(&browseDirLister{}, root)
 
 	if _, err := svc.Browse(context.Background(), 1, filepath.Join(root, "gone")); !errors.Is(err, domain.ErrNotFound) {
 		t.Errorf("missing inside root: err = %v, want ErrNotFound", err)
@@ -229,68 +329,12 @@ func TestFsBrowseFiltersHiddenAndSymlinks(t *testing.T) {
 	if err := os.Symlink(filepath.Join(root, "visible"), filepath.Join(root, "link")); err != nil {
 		t.Skipf("symlinks not supported here: %v", err)
 	}
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
-	res, err := svc.Browse(context.Background(), 1, root)
+	res, err := unconfined(&browseDirLister{}).Browse(context.Background(), 1, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := entryNames(res); !equalStrings(got, []string{"visible"}) {
 		t.Errorf("entries = %v, want [visible]", got)
-	}
-}
-
-func TestFsBrowseMarksRegisteredEntries(t *testing.T) {
-	root := t.TempDir()
-	a := mkdirAll(t, root, "a")
-	mkdirAll(t, root, "b")
-	svc := NewFsBrowseService(
-		&browseDirLister{paths: []library.MediaPath{library.MediaPath(a)}},
-		[]library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}},
-	)
-	res, err := svc.Browse(context.Background(), 1, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range res.Entries {
-		want := e.Name == "a"
-		if e.Registered != want {
-			t.Errorf("%s: registered = %v, want %v", e.Name, e.Registered, want)
-		}
-	}
-}
-
-func TestFsBrowseParentPathIsEmptyAtRoot(t *testing.T) {
-	base := t.TempDir()
-	root := mkdirAll(t, base, "root")
-	mkdirAll(t, root, "sub")
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
-
-	atRoot, err := svc.Browse(context.Background(), 1, root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if atRoot.ParentPath != "" {
-		t.Errorf("at root: parent = %q, want empty", atRoot.ParentPath)
-	}
-	below, err := svc.Browse(context.Background(), 1, filepath.Join(root, "sub"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if below.ParentPath != root {
-		t.Errorf("below root: parent = %q, want %q", below.ParentPath, root)
-	}
-}
-
-// A trailing slash on a root is the root, not a child with an empty parent.
-func TestFsBrowseTreatsTrailingSlashAsRoot(t *testing.T) {
-	root := mkdirAll(t, t.TempDir(), "root")
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
-	res, err := svc.Browse(context.Background(), 1, root+"/")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Path != root || res.ParentPath != "" {
-		t.Errorf("path/parent = %q/%q, want %q/\"\"", res.Path, res.ParentPath, root)
 	}
 }
 
@@ -304,8 +348,7 @@ func TestFsBrowsePermissionDenied(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
-	_, err := svc.Browse(context.Background(), 1, locked)
+	_, err := confined(&browseDirLister{}, root).Browse(context.Background(), 1, locked)
 	if !errors.Is(err, domain.ErrForbidden) {
 		t.Fatalf("err = %v, want ErrForbidden", err)
 	}
@@ -317,7 +360,7 @@ func TestFsBrowsePermissionDenied(t *testing.T) {
 // The deadline gives up on a listing that never answers.
 func TestFsBrowseTimesOut(t *testing.T) {
 	root := mkdirAll(t, t.TempDir(), "root")
-	svc := NewFsBrowseService(&browseDirLister{}, []library.BrowseCandidate{{Path: root, Kind: library.RootKindMovies}})
+	svc := confined(&browseDirLister{}, root)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err := svc.Browse(ctx, 1, root)
@@ -351,16 +394,4 @@ func TestDefaultBrowseCandidatesAreAbsolute(t *testing.T) {
 			t.Errorf("candidate %q must be a media folder, not the home", c.Path)
 		}
 	}
-}
-
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

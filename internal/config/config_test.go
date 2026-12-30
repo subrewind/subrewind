@@ -14,6 +14,7 @@ import (
 var configEnvNames = []string{
 	"SUBREWIND_ADDR",
 	"SUBREWIND_AUTH",
+	"SUBREWIND_BROWSABLE_ROOTS",
 	"SUBREWIND_COOKIE_SECURE",
 	"SUBREWIND_CORS_ORIGINS",
 	"SUBREWIND_DATA_DIR",
@@ -663,6 +664,61 @@ func TestCORSOriginsRejectsInvalid(t *testing.T) {
 		// entries the user knows which one to fix.
 		if !strings.Contains(err.Error(), strconv.Quote(tc.bad)) {
 			t.Errorf("CORS_ORIGINS=%q: error should quote the offending item %q, got: %v", tc.value, tc.bad, err)
+		}
+	}
+}
+
+// The directory picker is unconfined by default (bare metal): no roots means
+// every readable absolute path may be listed.
+func TestBrowsableRootsEmptyByDefault(t *testing.T) {
+	for _, v := range []string{"", "   ", " , ,"} {
+		cleanConfigEnv(t)
+		t.Setenv("SUBREWIND_BROWSABLE_ROOTS", v)
+		c, err := Load()
+		if err != nil {
+			t.Fatalf("BROWSABLE_ROOTS=%q: %v", v, err)
+		}
+		if len(c.BrowsableRoots) != 0 {
+			t.Errorf("BROWSABLE_ROOTS=%q → %v, want no roots", v, c.BrowsableRoots)
+		}
+	}
+}
+
+// Several roots: whitespace tolerated, empty entries dropped, each path
+// cleaned so that a trailing slash or a doubled separator cannot turn two
+// spellings of one directory into two roots.
+func TestBrowsableRootsList(t *testing.T) {
+	cleanConfigEnv(t)
+	t.Setenv("SUBREWIND_BROWSABLE_ROOTS", " /media/series , /media/films//, ,/mnt/nas ")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/media/series", "/media/films", "/mnt/nas"}
+	if strings.Join(c.BrowsableRoots, "|") != strings.Join(want, "|") {
+		t.Errorf("BrowsableRoots = %v, want %v", c.BrowsableRoots, want)
+	}
+}
+
+// A relative or "~" root would match nothing at browse time while looking
+// configured — every directory would answer "outside the browsable roots" with
+// no hint why — so Load refuses it and names the entry.
+func TestBrowsableRootsRejectsRelativeAndTilde(t *testing.T) {
+	cases := []struct{ value, bad string }{
+		{"media/series", "media/series"},
+		{"~/Movies", "~/Movies"},
+		{"/media/series, ./relative", "./relative"},
+	}
+	for _, tc := range cases {
+		cleanConfigEnv(t)
+		t.Setenv("SUBREWIND_BROWSABLE_ROOTS", tc.value)
+		_, err := Load()
+		if err == nil {
+			t.Errorf("BROWSABLE_ROOTS=%q: must be rejected", tc.value)
+			continue
+		}
+		if !strings.Contains(err.Error(), "SUBREWIND_BROWSABLE_ROOTS") || !strings.Contains(err.Error(), strconv.Quote(tc.bad)) {
+			t.Errorf("BROWSABLE_ROOTS=%q: error should name the variable and quote %q, got: %v", tc.value, tc.bad, err)
 		}
 	}
 }

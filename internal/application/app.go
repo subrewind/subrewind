@@ -63,9 +63,9 @@ type App struct {
 	Capture *CaptureService
 	Online  *OnlineService
 	// Fs is the directory picker (browsable roots + one listing) for the
-	// add-directory page. Built only through SetFsBrowse, because the
-	// well-known locations to probe are a wiring decision; left nil the
-	// picker endpoints answer 422 unsupported.
+	// add-directory page. Built only through SetFsBrowse, because the starting
+	// points to probe and the boundary (SUBREWIND_BROWSABLE_ROOTS) are wiring
+	// decisions; left nil the picker endpoints answer 422 unsupported.
 	Fs *FsBrowseService
 
 	// Repos aggregates repositories. The interfaces layer never touches it (it
@@ -124,10 +124,12 @@ func (a *App) SetTTS(cache domaintts.Cache) {
 
 // SetFsBrowse injects the directory picker; candidates are the well-known
 // locations probed on this server (cmd passes DefaultBrowseCandidates(), tests
-// their own temporary directories). Call during wiring; without it app.Fs stays
-// nil and the picker endpoints answer 422 unsupported.
-func (a *App) SetFsBrowse(candidates []library.BrowseCandidate) {
-	a.Fs = NewFsBrowseService(a.Repos.Dirs, candidates)
+// their own temporary directories) and roots is SUBREWIND_BROWSABLE_ROOTS
+// (non-empty confines the picker to those directories, empty leaves it
+// unconfined). Call during wiring; without it app.Fs stays nil and the picker
+// endpoints answer 422 unsupported.
+func (a *App) SetFsBrowse(candidates []library.BrowseCandidate, roots []string) {
+	a.Fs = NewFsBrowseService(a.Repos.Dirs, candidates, roots)
 }
 
 // SetPlayback wires the HLS window sessions: session root directory, the ffmpeg

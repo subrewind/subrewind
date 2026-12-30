@@ -8,12 +8,11 @@ import (
 )
 
 // The directory picker (GET /fs/roots, /fs/browse) is a read-only view of the
-// server's file system. What it may show is defined here, as pure path
-// arithmetic: the browsable roots are the user's registered media directories
-// plus the well-known media locations that exist on the server, and from each
-// root one can only go down. The parent of a root, a sibling, the user's home
-// directory itself — none of these are reachable: the server listens on the
-// LAN and a login must not amount to a listing of the whole disk.
+// server's file system. The boundary arithmetic lives here as pure path
+// functions; which roots apply is the deployment's decision (see
+// FsBrowseService): a container confines the picker to its bound media
+// directory, a bare-metal host does not confine it at all. Registered media
+// directories are never part of the boundary — only starting points.
 //
 // Comparison is byte-wise and case-sensitive. On a case-insensitive file
 // system (APFS) two spellings of one directory are treated as two paths; that
@@ -72,6 +71,7 @@ const (
 	RootKindMedia      BrowseRootKind = "media"
 	RootKindDownloads  BrowseRootKind = "downloads"
 	RootKindVolume     BrowseRootKind = "volume"
+	RootKindConfigured BrowseRootKind = "configured"
 	RootKindRegistered BrowseRootKind = "registered"
 )
 
@@ -87,8 +87,10 @@ func RootKindOrder(k BrowseRootKind) int {
 		return 2
 	case RootKindVolume:
 		return 3
+	case RootKindConfigured:
+		return 4
 	}
-	return 4
+	return 5
 }
 
 // BrowseCandidate is a well-known location probed on the server (~/Movies,

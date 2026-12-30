@@ -82,6 +82,20 @@ type Config struct {
 	// matched exactly; no wildcards. Only needed when the web client is deployed
 	// separately from the server (different port or domain).
 	CORSOrigins []string
+	// BrowsableRoots confines the directory picker of the add-directory page
+	// (GET /fs/roots, /fs/browse): absolute paths, comma-separated
+	// (SUBREWIND_BROWSABLE_ROOTS). When set, the picker may reach only these
+	// roots and what lies below them, and the well-known media locations are no
+	// longer probed. When unset (the bare-metal default), the picker is not
+	// confined: any absolute path the server process can read may be listed,
+	// and the well-known locations (~/Movies, /Volumes/* …) serve as starting
+	// points. The container image sets /media, the directory its compose files
+	// bind-mount media into, because inside a container the host's home and
+	// /Volumes do not exist and a bound path is the only thing worth showing.
+	// Registered media directories never widen the boundary; they only get
+	// flagged in listings. Load does no IO: a root that does not exist is not
+	// an error here, it simply yields no starting point.
+	BrowsableRoots []string
 	// ExtensionPath is the browser extension package (zip) served by
 	// GET /extension/download (SUBREWIND_EXTENSION_PATH; default
 	// <DataDir>/extension/subrewind-extension.zip, resolved after DataDir).
@@ -227,6 +241,11 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	c.CORSOrigins = origins
+	roots, err := parseBrowsableRoots(os.Getenv("SUBREWIND_BROWSABLE_ROOTS"))
+	if err != nil {
+		return nil, err
+	}
+	c.BrowsableRoots = roots
 	// The extension package default lives under the data directory, so it must
 	// be resolved after DataDir is final (hence here, not in the literal
 	// above). Like every other variable, an empty value counts as unset and
@@ -276,6 +295,36 @@ func parseCORSOrigins(v string) ([]string, error) {
 			return nil, fmt.Errorf("SUBREWIND_CORS_ORIGINS: %q is not an http(s) origin (expected scheme://host[:port], no path)", s)
 		}
 		out = append(out, s)
+	}
+	return out, nil
+}
+
+// parseBrowsableRoots parses SUBREWIND_BROWSABLE_ROOTS: a comma-separated list
+// of absolute directory paths, tolerant of surrounding whitespace, with empty
+// entries dropped. Empty (unset, or all empty entries) means "not confined" and
+// nil is returned. Paths are normalised through filepath.Clean so that a
+// trailing slash or a doubled separator cannot make two spellings of one
+// directory into two roots.
+//
+// A relative entry fails Load: the picker compares paths byte-wise against the
+// roots, and a relative root would match nothing while looking configured —
+// the user would see "outside the browsable roots" for every directory and no
+// hint why. A "~" entry is rejected for the same reason: the shell would expand
+// it interactively, but the env of a launchd service or a container does not.
+func parseBrowsableRoots(v string) ([]string, error) {
+	var out []string
+	for _, s := range strings.Split(v, ",") {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if strings.HasPrefix(s, "~") {
+			return nil, fmt.Errorf("SUBREWIND_BROWSABLE_ROOTS: %q starts with ~; give the expanded absolute path", s)
+		}
+		if !filepath.IsAbs(s) {
+			return nil, fmt.Errorf("SUBREWIND_BROWSABLE_ROOTS: %q is not an absolute path", s)
+		}
+		out = append(out, filepath.Clean(s))
 	}
 	return out, nil
 }

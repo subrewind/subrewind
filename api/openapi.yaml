@@ -306,10 +306,13 @@ paths:
       summary: Starting points for the server-side directory picker
       description: >-
         Lists where the "Browse…" dialog of the add-directory page may start: the current user's
-        registered media directories (first, in their sort order) and then the well-known media
-        locations that exist on the server (`~/Movies`, `~/Media`, `~/media`, `~/Downloads`,
-        `/Volumes/*`). A location that is already registered appears once, as a registered entry.
-        The list may be empty — nothing exists yet and nothing is registered — which is not an
+        registered media directories first (in their sort order, flagged `registered`), then
+        either the deployment's configured browsable roots (`SUBREWIND_BROWSABLE_ROOTS`, kind
+        `configured`; the container image sets `/media`) or, when none are configured, the
+        well-known media locations that exist on the server (`~/Movies`, `~/Media`, `~/media`,
+        `~/Downloads`, `/Volumes/*`). A path that is both registered and a starting point appears
+        once, as registered. Registered directories are starting points, not boundaries. The list
+        may be empty — nothing registered and no starting point on this machine — which is not an
         error: the user then types the path by hand.
       responses:
         '200':
@@ -322,15 +325,17 @@ paths:
   /fs/browse:
     get:
       tags: [library]
-      summary: List the sub-directories of a server-side directory (descend only)
+      summary: List the sub-directories of a server-side directory
       description: >-
-        Browsing is confined to the union of the current user's registered media directories and the
-        well-known locations listed by `GET /fs/roots`: `path` must be one of those roots or lie below
-        one of them. There is no way to reach a parent, a sibling or anything outside; a path that
-        only looks inside (`..` climbing out) is rejected the same way (403). `path` is normalised
-        by the server with `filepath.Clean` before the check — this is a read, nothing is stored.
-        Path comparison is byte-wise and case-sensitive. Entries are directories only; hidden names
-        (leading `.`) and symbolic links are never listed, matching what a scan would skip.
+        When the deployment configures browsable roots (`SUBREWIND_BROWSABLE_ROOTS`; the container
+        image sets `/media`) browsing is confined to them: `path` must be one of those roots or lie
+        below one, and a path that only looks inside (`..` climbing out) is rejected the same way
+        (403). When none are configured (bare metal) any absolute path the server process can read
+        may be listed. Registered media directories never widen the boundary in either mode; they
+        are only flagged in the entries. `path` is normalised by the server with `filepath.Clean`
+        before the check — this is a read, nothing is stored. Path comparison is byte-wise and
+        case-sensitive. Entries are directories only; hidden names (leading `.`) and symbolic links
+        are never listed, matching what a scan would skip.
       parameters:
         - name: path
           in: query
@@ -1274,11 +1279,12 @@ components:
 
     FsRootKind:
       type: string
-      enum: [movies, media, downloads, volume, registered]
+      enum: [movies, media, downloads, volume, configured, registered]
       description: >-
-        Where a starting point comes from. `registered` is one of the user's media directories; the
-        others are well-known locations probed on the server (`~/Movies` → movies, `~/Media` /
-        `~/media` → media, `~/Downloads` → downloads, `/Volumes/<name>` → volume).
+        Where a starting point comes from. `registered` is one of the user's media directories;
+        `configured` is a deployment's `SUBREWIND_BROWSABLE_ROOTS` entry; the others are well-known
+        locations probed on the server (`~/Movies` → movies, `~/Media` / `~/media` → media,
+        `~/Downloads` → downloads, `/Volumes/<name>` → volume).
 
     FsRoot:
       type: object
@@ -1310,7 +1316,10 @@ components:
         path: { type: string, description: The normalised directory that was listed }
         parentPath:
           type: [string, 'null']
-          description: The parent directory, or `null` when `path` is itself a browsable root (the "go up" control is disabled then)
+          description: >-
+            The parent directory, or `null` when there is nowhere to go up to: the file system
+            root, or a configured browsable root (its parent is outside the boundary). Going up
+            from a well-known starting point is allowed — that is how one reaches its siblings.
         entries:
           type: array
           description: Sub-directories sorted by name; hidden and symbolic-link entries are absent
