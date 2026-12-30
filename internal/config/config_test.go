@@ -33,6 +33,8 @@ var configEnvNames = []string{
 	"SUBREWIND_TOKEN_TTL",
 	"SUBREWIND_TRUSTED_PROXIES",
 	"SUBREWIND_WEB_DIR",
+	"SUBREWIND_TTS_URL",
+	"SUBREWIND_LANGUAGE_URL",
 }
 
 // cleanConfigEnv blanks every config environment variable so that a real
@@ -141,6 +143,53 @@ func TestWebDir(t *testing.T) {
 	}
 	if c.WebDir != "" {
 		t.Errorf("WEB_DIR=\"\" → %q, want empty", c.WebDir)
+	}
+}
+
+// The two service URL fallbacks: unset (the dev default) means no fallback; a
+// set value is taken verbatim (the trailing slash is the settings' concern, not
+// Load's).
+func TestServiceURLFallbacks(t *testing.T) {
+	cleanConfigEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TTSURL != "" || c.LanguageURL != "" {
+		t.Errorf("TTSURL/LanguageURL defaults = %q/%q, want empty", c.TTSURL, c.LanguageURL)
+	}
+	t.Setenv("SUBREWIND_TTS_URL", "http://kokoro:7100")
+	t.Setenv("SUBREWIND_LANGUAGE_URL", "https://language.internal:7119/")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TTSURL != "http://kokoro:7100" || c.LanguageURL != "https://language.internal:7119/" {
+		t.Errorf("TTSURL/LanguageURL overrides = %q/%q", c.TTSURL, c.LanguageURL)
+	}
+}
+
+// A value that is not an http(s) URL fails Load and names the variable: the
+// same rule the settings themselves enforce, so the stack can never start with
+// a pre-set URL the settings page would refuse to save back.
+func TestServiceURLFallbacksRejectInvalid(t *testing.T) {
+	for _, tc := range []struct{ k, v string }{
+		{"SUBREWIND_TTS_URL", "ftp://kokoro:7100"},
+		{"SUBREWIND_TTS_URL", "kokoro:7100"},
+		{"SUBREWIND_TTS_URL", "http://"},
+		{"SUBREWIND_LANGUAGE_URL", "file:///tmp/parse"},
+		{"SUBREWIND_LANGUAGE_URL", "localhost:7119"},
+	} {
+		cleanConfigEnv(t)
+		t.Setenv(tc.k, tc.v)
+		_, err := Load()
+		if err == nil {
+			t.Errorf("%s=%s: must be rejected", tc.k, tc.v)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.k) {
+			t.Errorf("%s=%s: error should name the variable, got: %v", tc.k, tc.v, err)
+		}
 	}
 }
 

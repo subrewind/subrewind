@@ -7,6 +7,62 @@ import (
 	"testing"
 )
 
+// The deployment fallbacks apply only to the two service URL keys, only when
+// injected, and an empty injection is the factory default again. The global is
+// restored afterwards so other tests see the untouched state.
+func TestDeployDefaults(t *testing.T) {
+	t.Cleanup(func() { SetDeployDefaults("", "") })
+
+	// Nothing injected: every key gets its factory default.
+	if got := DefaultsFor(KeyTTSURL); got != Defaults[KeyTTSURL] {
+		t.Errorf("TTSURL without deploy default = %q, want factory %q", got, Defaults[KeyTTSURL])
+	}
+	SetDeployDefaults("http://kokoro:7100", "http://language:7119")
+	if got := DefaultsFor(KeyTTSURL); got != "http://kokoro:7100" {
+		t.Errorf("TTSURL with deploy default = %q", got)
+	}
+	if got := DefaultsFor(KeyLanguageURL); got != "http://language:7119" {
+		t.Errorf("LanguageURL with deploy default = %q", got)
+	}
+	// Other keys are untouched by the injection.
+	if got := DefaultsFor(KeyTTSCacheMaxMB); got != Defaults[KeyTTSCacheMaxMB] {
+		t.Errorf("TTSCacheMaxMB must keep its factory default, got %q", got)
+	}
+	// One side empty keeps that side on the factory default.
+	SetDeployDefaults("", "http://language:7119")
+	if got := DefaultsFor(KeyTTSURL); got != Defaults[KeyTTSURL] {
+		t.Errorf("TTSURL with empty deploy default = %q, want factory %q", got, Defaults[KeyTTSURL])
+	}
+	if got := DefaultsFor(KeyLanguageURL); got != "http://language:7119" {
+		t.Errorf("LanguageURL with the other side empty = %q", got)
+	}
+	// The deployed value must itself be a legal setting: LoadMap would otherwise
+	// hand out a value Validate rejects, and the web client's settings page
+	// would show a URL that cannot be saved back.
+	SetDeployDefaults("http://kokoro:7100", "http://language:7119")
+	for k, v := range map[Key]string{KeyTTSURL: DefaultsFor(KeyTTSURL), KeyLanguageURL: DefaultsFor(KeyLanguageURL)} {
+		if !Validate(k, v) {
+			t.Errorf("deploy default for %s must validate: %q", k, v)
+		}
+	}
+}
+
+// ValidServiceURL is the single rule for the two URL settings and the two
+// environment variables that pre-set them: empty is legal (not configured),
+// otherwise http(s) with a host, nothing else.
+func TestValidServiceURL(t *testing.T) {
+	for _, v := range []string{"", "http://kokoro:7100", "https://tts.example.com", "http://192.168.1.10:7100/"} {
+		if !ValidServiceURL(v) {
+			t.Errorf("ValidServiceURL(%q) = false, want true", v)
+		}
+	}
+	for _, v := range []string{"ftp://example.com", "file:///tmp/x", "kokoro:7100", "localhost:7100", "http://", "://x"} {
+		if ValidServiceURL(v) {
+			t.Errorf("ValidServiceURL(%q) = true, want false", v)
+		}
+	}
+}
+
 // Every default value must be a legal one: LoadMap falls back to Defaults, and
 // a default that failed Validate would mean the service starts up holding an
 // "illegal" setting. Every writable key must also have a default (a missing

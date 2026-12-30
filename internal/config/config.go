@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/subrewind/subrewind/internal/domain/settings"
 )
 
 // Config is the server runtime configuration. Every field comes from an
@@ -96,6 +98,18 @@ type Config struct {
 	// validates it): a typo here would leave an image that serves API only while
 	// looking deployed.
 	WebDir string
+	// TTSURL and LanguageURL are the deployment's fallback values for the
+	// tts.url / language.url user settings (SUBREWIND_TTS_URL /
+	// SUBREWIND_LANGUAGE_URL; empty = no fallback, the user setting alone
+	// decides). They are what lets a container stack point the server at its
+	// sibling services without a visit to the settings page: the values apply
+	// only while the user has set nothing, and a user who clears the field in
+	// the web client stores "", which wins over them (see
+	// settings.SetDeployDefaults). Validated with the same rule as the settings
+	// themselves so a typo fails startup rather than pre-setting a URL the
+	// settings page would refuse to save back.
+	TTSURL      string
+	LanguageURL string
 }
 
 // Load reads the configuration from the environment. A variable set to the
@@ -222,6 +236,19 @@ func Load() (*Config, error) {
 	// no default, and the empty string (unset) is the "off" value itself. The
 	// directory is not checked here — Load does no IO; cmd validates it.
 	c.WebDir = os.Getenv("SUBREWIND_WEB_DIR")
+	// The two service URL fallbacks: read raw (empty = unset = no fallback) and
+	// validated with the settings' own rule. A misspelling is a startup error
+	// naming the variable, like every other variable here — silently ignoring it
+	// would leave the stack running with the service unconfigured while the
+	// operator believes it is wired up.
+	c.TTSURL = os.Getenv("SUBREWIND_TTS_URL")
+	if !settings.ValidServiceURL(c.TTSURL) {
+		return nil, fmt.Errorf("SUBREWIND_TTS_URL: %q is not an http(s) URL (expected scheme://host[:port], or empty)", c.TTSURL)
+	}
+	c.LanguageURL = os.Getenv("SUBREWIND_LANGUAGE_URL")
+	if !settings.ValidServiceURL(c.LanguageURL) {
+		return nil, fmt.Errorf("SUBREWIND_LANGUAGE_URL: %q is not an http(s) URL (expected scheme://host[:port], or empty)", c.LanguageURL)
+	}
 	return c, nil
 }
 

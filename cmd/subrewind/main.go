@@ -22,6 +22,7 @@ import (
 	"github.com/subrewind/subrewind/internal/domain"
 	"github.com/subrewind/subrewind/internal/domain/identity"
 	"github.com/subrewind/subrewind/internal/domain/language"
+	"github.com/subrewind/subrewind/internal/domain/settings"
 	infauth "github.com/subrewind/subrewind/internal/infrastructure/auth"
 	inflang "github.com/subrewind/subrewind/internal/infrastructure/language/en"
 	ls "github.com/subrewind/subrewind/internal/infrastructure/languageservice"
@@ -82,6 +83,11 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
+
+	// The deployment's fallback URLs for tts.url / language.url (the container
+	// stack sets them to its sibling services). Injected before anything can
+	// read settings, so no request ever sees a half-configured server.
+	settings.SetDeployDefaults(cfg.TTSURL, cfg.LanguageURL)
 
 	logger, logClose, err := setupLogger(cfg)
 	if err != nil {
@@ -268,7 +274,15 @@ func runServe() error {
 	if cfg.AuthEnabled {
 		authState = "on"
 	}
-	logger.Info("subrewind listening", "addr", cfg.Addr, "dataDir", cfg.DataDir, "auth", authState)
+	attrs := []any{"addr", cfg.Addr, "dataDir", cfg.DataDir, "auth", authState}
+	// The two fallbacks are visible on the settings page, but a stack operator
+	// reading the container log wants to see right away what the server was
+	// pointed at. Only logged when set, so the bare-metal default log is
+	// unchanged.
+	if cfg.TTSURL != "" || cfg.LanguageURL != "" {
+		attrs = append(attrs, "ttsURL", cfg.TTSURL, "languageURL", cfg.LanguageURL)
+	}
+	logger.Info("subrewind listening", attrs...)
 	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
 		return err
 	}

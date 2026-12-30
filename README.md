@@ -17,7 +17,7 @@ subrewind 服务端（Go，本仓库）──── 子进程 ────> 语�
 SQLite 数据目录（db / secrets / tts-cache / streams / logs）
 ```
 
-两种运行形态：**裸机**（`deploy.sh`，见下）与**容器镜像**（工作区根 `build/` 目录的 Dockerfile 把服务端、网页端产物与语言服务打成一个镜像，`build/release.sh` 构建并推 Gitea；说明见 `build/README.md`）。镜像设了 `SUBREWIND_WEB_DIR`，服务端自己托管网页端，浏览器打开服务端地址即是页面。
+两种运行形态：**裸机**（`deploy.sh`，见下）与**容器镜像**（工作区根 `build/` 目录的 Dockerfile 把服务端、网页端产物与语言服务打成一个镜像，`build/release.sh` 构建并推 Gitea；说明见 `build/README.md`）。镜像设了 `SUBREWIND_WEB_DIR`，服务端自己托管网页端，浏览器打开服务端地址即是页面。`build/docker-compose.yml` 是**全家桶**：服务端 + Kokoro TTS + trf 档语言服务一起拉起，服务端经 `SUBREWIND_TTS_URL` / `SUBREWIND_LANGUAGE_URL` 自动指向另两个容器，不用进设置页手填。
 
 ## 快速开始
 
@@ -50,6 +50,8 @@ npm run dev
 | `SUBREWIND_DATA_DIR` | `./data` | 数据目录（db / secrets / tts-cache / streams / logs） |
 | `SUBREWIND_EXTENSION_PATH` | `<数据目录>/extension/subrewind-extension.zip` | 浏览器扩展包（zip）路径，供 `GET /api/v1/extension/download` 下载（免鉴权）；文件缺失不算启动错误，端点回 404。换包后 ETag 按内容重算，无需重启 |
 | `SUBREWIND_WEB_DIR` | 未设 | 网页端构建产物目录（`vite build` 的 `dist/`）；设了服务端就从 `/` 托管网页端（深链 `/settings`、`/player/:id` 等回 `index.html`，`/assets/*` 带 hash 长缓存，响应带 CSP / nosniff 等安全头），未设 = 不托管、只提供 API（开发默认，网页端走 Vite dev）。目录不存在或没有 `index.html` **启动报错**（与扩展包不同：配错了却看起来在运行更糟）。容器镜像把它设成 `/app/web` |
+| `SUBREWIND_TTS_URL` | 未设 | `tts.url` 设置的**部署级兜底**：用户从未设置时生效，设置页会显示它；用户在页面填了以页面为准，**清空（存 `""`）= 关闭，部署值不会回来**。容器全家桶 compose 设成 `http://kokoro:7100`。校验同设置本身（空或 http(s) 地址），非法值启动报错 |
+| `SUBREWIND_LANGUAGE_URL` | 未设 | `language.url` 设置的部署级兜底，语义同上；只影响**语法解析**，词形索引永远走内置子进程。容器全家桶 compose 设成 `http://language:7119`（trf 档） |
 | `SUBREWIND_LOG_LEVEL` | `info` | debug / info / warn / error（大小写不敏感）；其它值启动报错，不静默回退。访问日志是 Info：每个业务请求一行（媒体数据接口除外），含请求 / 响应头与正文（凭据头与上游 URL 中的凭据脱敏，正文各截断在 64 KiB），所以 `warn` 以上会整份丢失访问记录；5xx 与 panic 的错误日志另记（含原因，凭 `requestId` 与访问日志关联） |
 | `SUBREWIND_LOG_FILE` | 未设 | 未设写 stdout（文本）；设了只取它的**目录**，自身的文件名被忽略，按天写 JSON 到 `<目录>/subrewind-<YYYY-MM-DD>.log`（配成 `logs/app.log`、`logs/subrewind.log` 还是以分隔符结尾的 `logs/`，写出来的都是该目录下的 `subrewind-<日期>.log`），跨天在首次写入时切换，保留 7 天（今天 + 前 6 天，超期文件在启动时与跨天切换时清理），不按大小轮转。文件权限 `0600`——日志含请求与响应正文 |
 | `SUBREWIND_AUTH` | `off` | 鉴权开关：on / off（大小写不敏感）。默认关闭鉴权，所有请求以内置 admin 为 owner；拼错启动报错 |

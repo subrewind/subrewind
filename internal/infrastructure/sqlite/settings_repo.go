@@ -18,11 +18,15 @@ var _ settings.SettingsRepository = (*SettingsRepository)(nil)
 func NewSettingsRepository(db *sql.DB) *SettingsRepository { return &SettingsRepository{db: db} }
 
 // LoadMap returns all settings for an owner as a flat key→value map, with
-// defaults pre-filled as the fallback. Transaction-aware: the executor comes
-// from conn(ctx, r.db) because the pool is capped at 1 connection and going
-// straight to db inside a transaction would wait forever (see tx.go). No caller
-// does that today, but PATCH settings writes several keys in one transaction and
-// someone reading there someday would deadlock.
+// defaults pre-filled as the fallback (settings.DefaultsFor: the factory
+// default, or the deployment's URL for tts.url / language.url when one was
+// injected). Stored rows overlay the defaults — including a stored "", which
+// is how a user turns off a service the deployment pre-configured.
+// Transaction-aware: the executor comes from conn(ctx, r.db) because the pool
+// is capped at 1 connection and going straight to db inside a transaction
+// would wait forever (see tx.go). No caller does that today, but PATCH
+// settings writes several keys in one transaction and someone reading there
+// someday would deadlock.
 func (r *SettingsRepository) LoadMap(ctx domain.Context, owner domain.OwnerID) (map[string]string, error) {
 	rows, err := conn(ctx, r.db).QueryContext(ctx, `SELECT key, value FROM user_settings WHERE owner_id=?`, int64(owner))
 	if err != nil {
@@ -30,8 +34,8 @@ func (r *SettingsRepository) LoadMap(ctx domain.Context, owner domain.OwnerID) (
 	}
 	defer func() { _ = rows.Close() }()
 	m := map[string]string{}
-	for k, v := range settings.Defaults {
-		m[string(k)] = v
+	for k := range settings.Defaults {
+		m[string(k)] = settings.DefaultsFor(k)
 	}
 	for rows.Next() {
 		var k, v string

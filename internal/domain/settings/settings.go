@@ -86,6 +86,47 @@ var Defaults = map[Key]string{
 	KeyLanguageURL:         "",
 }
 
+// deployTTSURL and deployLanguageURL are the operator-provided fallbacks for
+// the two upstream service URLs, injected once by cmd from
+// SUBREWIND_TTS_URL / SUBREWIND_LANGUAGE_URL (see SetDeployDefaults). They are
+// kept apart from Defaults: Defaults is the factory state every key must have,
+// while these are per-deployment and usually empty.
+var (
+	deployTTSURL      string
+	deployLanguageURL string
+)
+
+// SetDeployDefaults injects the deployment's fallback URLs for tts.url and
+// language.url (wiring time, before any request). It is the container
+// stack's way of pointing the server at its sibling services without a visit
+// to the settings page: the values apply only where the user has set nothing,
+// because LoadMap overlays the stored rows on top of the defaults — and a
+// user who clears the field in the web client stores "", which wins over the
+// deployment value and turns the service off. An empty argument leaves the
+// factory default (not configured) in place for that key.
+func SetDeployDefaults(ttsURL, languageURL string) {
+	deployTTSURL = ttsURL
+	deployLanguageURL = languageURL
+}
+
+// DefaultsFor returns the value LoadMap falls back to for k when the user has
+// no row for it: the deployment's URL for the two service keys when one was
+// injected, otherwise the factory default. Keys other than the two service
+// URLs always get the factory default.
+func DefaultsFor(k Key) string {
+	switch k {
+	case KeyTTSURL:
+		if deployTTSURL != "" {
+			return deployTTSURL
+		}
+	case KeyLanguageURL:
+		if deployLanguageURL != "" {
+			return deployLanguageURL
+		}
+	}
+	return Defaults[k]
+}
+
 // Writable reports whether a key may be written through PATCH. lemmaProcessor
 // is not: it is written by the rebuild-lemma job, and a hand-edited value would
 // make the handshake compare against a processor that never built the index.
@@ -113,7 +154,7 @@ func Validate(k Key, v string) bool {
 	case KeySearchMode:
 		return v == "exact" || v == "lemma"
 	case KeyTTSURL, KeyLanguageURL:
-		return validServiceURL(v)
+		return ValidServiceURL(v)
 	case KeyTTSCacheMaxMB:
 		return validTTSCacheMaxMB(v)
 	}
@@ -136,10 +177,11 @@ func validRescanInterval(v string) bool {
 	return err == nil && secs > 0
 }
 
-// validServiceURL validates the upstream service URL settings (tts.url,
-// language.url): empty (not configured — the normal state, the server then
-// uses what it has built in or answers "not configured"), or an http(s) URL
-// with a non-empty host.
+// ValidServiceURL reports whether v is a legal upstream service URL
+// (tts.url, language.url, and the SUBREWIND_*_URL variables that pre-set them):
+// empty (not configured — the normal state, the server then uses what it has
+// built in or answers "not configured"), or an http(s) URL with a non-empty
+// host.
 //
 // The server uses this value to build the upstream address it sends requests
 // to, so only http / https are allowed: schemes like file:// or gopher:// are
@@ -147,7 +189,7 @@ func validRescanInterval(v string) bool {
 // "legal URL" means elsewhere. The trailing slash is removed at normalization
 // time (NormalizeTTSURL / NormalizeLanguageURL); validation only decides
 // legality.
-func validServiceURL(v string) bool {
+func ValidServiceURL(v string) bool {
 	if v == "" {
 		return true
 	}
