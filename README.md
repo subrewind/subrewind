@@ -34,7 +34,7 @@ npm run generate     # 从 ../subrewind/api/openapi.yaml 生成 API 类型等
 npm run dev
 ```
 
-浏览器打开 `http://localhost:35307`，首次使用在页面上创建管理员账号。
+浏览器打开 `http://localhost:35307`，启动即内置 admin 账号，打开页面即可使用，无需登录。
 
 语言服务的准备（一次性）：venv 建在本仓库 `.venv/`（含平台专属文件，macOS 与 Linux 不能共用同一目录；跨平台复用时 `deploy.sh` 会检测到并自动重建），含 spaCy 与 `en_core_web_sm` 模型。两种方式任选——手动 `python -m venv` + pip（步骤见部署指南 §2），或 `./deploy.sh start` 交给脚本用 uv 自动装。**开发实例要生效还须设 `SUBREWIND_LANGUAGESERVICE_PYTHON=.venv/bin/python`**（默认是 PATH 上的 `python3`，解释器没装 spaCy 时语法解析会静默降级 503，只有日志一条 Warn；词形处理器则降级为「原样 + 例外词表」（`en/fallback-1`），检索随之降级为精确匹配并在响应里标 `lemmaDegraded`）。服务进程在线、但加载的 `server.py` 是缺少 `/lemmatize` 端点的旧版时（例如可执行文件旁残留着一份旧脚本），处理器身份同样如实回退为 `en/fallback-1`（首次用到时向 `/lemmatize` 发一次空批次探测，结果进程内缓存），检索降级、`system-info` 的 `lemmaProcessorMismatch` 置真，而不是标着 spaCy 身份静默写出原词索引。
 
@@ -49,9 +49,10 @@ npm run dev
 | `SUBREWIND_EXTENSION_PATH` | `<数据目录>/extension/subrewind-extension.zip` | 浏览器扩展包（zip）路径，供 `GET /api/v1/extension/download` 下载（免鉴权）；文件缺失不算启动错误，端点回 404。换包后 ETag 按内容重算，无需重启 |
 | `SUBREWIND_LOG_LEVEL` | `info` | debug / info / warn / error（大小写不敏感）；其它值启动报错，不静默回退。访问日志是 Info：每个业务请求一行（媒体数据接口除外），含请求 / 响应头与正文（凭据头与上游 URL 中的凭据脱敏，正文各截断在 64 KiB），所以 `warn` 以上会整份丢失访问记录；5xx 与 panic 的错误日志另记（含原因，凭 `requestId` 与访问日志关联） |
 | `SUBREWIND_LOG_FILE` | 未设 | 未设写 stdout（文本）；设了只取它的**目录**，自身的文件名被忽略，按天写 JSON 到 `<目录>/subrewind-<YYYY-MM-DD>.log`（配成 `logs/app.log`、`logs/subrewind.log` 还是以分隔符结尾的 `logs/`，写出来的都是该目录下的 `subrewind-<日期>.log`），跨天在首次写入时切换，保留 7 天（今天 + 前 6 天，超期文件在启动时与跨天切换时清理），不按大小轮转。文件权限 `0600`——日志含请求与响应正文 |
-| `SUBREWIND_COOKIE_SECURE` | `auto` | Cookie Secure 位；auto 按请求是否 TLS 判定，也可 true / false |
-| `SUBREWIND_TOKEN_TTL` | `336h` | 令牌有效期（= 14 天，接受 `14d` 写法） |
-| `SUBREWIND_TOKEN_RENEW_AFTER` | `24h` | 续发间隔，必须小于 TTL |
+| `SUBREWIND_AUTH` | `off` | 鉴权开关：on / off（大小写不敏感）。默认关闭鉴权，所有请求以内置 admin 为 owner；拼错启动报错 |
+| `SUBREWIND_COOKIE_SECURE` | `auto` | 仅 `SUBREWIND_AUTH=on` 时生效。Cookie Secure 位；auto 按请求是否 TLS 判定，也可 true / false |
+| `SUBREWIND_TOKEN_TTL` | `336h` | 仅 `SUBREWIND_AUTH=on` 时生效。令牌有效期（= 14 天，接受 `14d` 写法） |
+| `SUBREWIND_TOKEN_RENEW_AFTER` | `24h` | 仅 `SUBREWIND_AUTH=on` 时生效。续发间隔，必须小于 TTL |
 | `SUBREWIND_LANGUAGESERVICE_PYTHON` | `python3` | 语言服务解释器路径；开发指向 `.venv/bin/python`，生产由 deploy.sh 设置 |
 | `SUBREWIND_LANGUAGESERVICE_MODEL` | `en_core_web_sm` | spaCy 模型名（由 Python 侧读取） |
 | `SUBREWIND_TRUSTED_PROXIES` | 空 | 逗号分隔 CIDR 白名单（反代后取真实协议用）；非法项静默忽略 |
