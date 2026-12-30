@@ -4,6 +4,8 @@ package application
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"log/slog"
 	"time"
@@ -106,6 +108,88 @@ func (s *IdentityService) runAfterBootstrap(owner int64) {
 		}
 		return
 	}
+}
+
+// EnsureAdmin guarantees that a user row exists and returns it. It backs the
+// auth-off mode (SUBREWIND_AUTH=off), where the middleware attributes every
+// request to this user: all nine business tables key their rows by owner_id, so
+// "no owner" would mean a server that can store nothing.
+//
+// An existing row is reused rather than a fresh "admin" created. Every request
+// must run under the row the data already belongs to, and the list's first
+// entry is the only candidate the service can find without hard-coding an ID:
+// on an existing deployment the owner_id values scattered across the business
+// tables point at whatever user was created first, which may well be "alice".
+// The username is kept as is; the built-in account is "the first row of the
+// users table", not necessarily a user named admin.
+//
+// Two processes starting at once may both see an empty list and both insert;
+// the users_username unique index lets only one through. A Save error is
+// therefore followed by one re-read: a non-empty list means the other process
+// won and its row is returned; an empty list means the error was real and is
+// returned unchanged.
+//
+// The preset-data hook runs for an existing row too, not only for a fresh one.
+// It is idempotent (ThemeService.Seed skips names already present), so a
+// re-run is free, and it repairs a database whose account was created but
+// whose seeding once failed — the hook failure is only logged, so the next
+// startup is the recovery path.
+func (s *IdentityService) EnsureAdmin(ctx domain.Context) (*identity.User, error) {
+	u, err := s.firstUser(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if u == nil {
+		pw, err := randomPassword()
+		if err != nil {
+			return nil, err
+		}
+		hash, err := s.hasher.Hash(pw)
+		if err != nil {
+			return nil, err
+		}
+		u = identity.NewUser("admin", hash)
+		if err := s.users.Save(ctx, u); err != nil {
+			// Lost a startup race with another process: reuse its row.
+			winner, lerr := s.firstUser(ctx)
+			if lerr == nil && winner != nil {
+				u = winner
+			} else {
+				return nil, err
+			}
+		}
+	}
+	if s.afterBootstrap != nil {
+		s.runAfterBootstrap(u.ID)
+	}
+	return u, nil
+}
+
+// firstUser returns the first user in the repository, nil when there is none.
+func (s *IdentityService) firstUser(ctx domain.Context) (*identity.User, error) {
+	ids, err := s.users.ListIDs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.users.GetByID(ctx, ids[0])
+}
+
+// randomPassword produces the password of the built-in admin: 32 bytes from
+// crypto/rand, base64-encoded without padding (43 characters, within the 8–256
+// rule of ValidatePassword). The users table requires a password_hash, and
+// a random one keeps the row locked even if SUBREWIND_AUTH is later turned on
+// by mistake or on purpose: nobody can sign in as admin without running
+// reset-password first. That is the natural extension of "auth is off": the
+// account is usable, not guessable.
+func randomPassword() (string, error) {
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return base64.RawStdEncoding.EncodeToString(buf), nil
 }
 
 // IssueToken exchanges a username and password for a JWT.
