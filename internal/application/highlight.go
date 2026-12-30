@@ -23,8 +23,19 @@ func b64Encode(b []byte) string {
 //
 // The compaction works by blanking the Text of non-matching hits and removing
 // them afterwards, so the slice is reused rather than reallocated per hit.
+//
+// Lemma lookups for the whole page go through ONE processor call
+// (collectLemmas): a Lemmatize call is a language-service round trip, and
+// doing it per token cost hundreds of round trips per page.
 func highlightAndFilter(q *search.Query, res *search.Result, mode search.Mode, targetLang string) {
 	proc := processorFor(targetLang)
+	// Only the wildcard refinement blanks hits; for the lemma table every hit
+	// is a candidate, and a blanked one simply contributes a few unused words.
+	texts := make([]string, len(res.Items))
+	for i := range res.Items {
+		texts[i] = res.Items[i].Text
+	}
+	lemmas := collectLemmas(proc, q, texts, mode)
 	for i := range res.Items {
 		h := &res.Items[i]
 		if q.HasWildcard {
@@ -33,7 +44,7 @@ func highlightAndFilter(q *search.Query, res *search.Result, mode search.Mode, t
 				continue
 			}
 		}
-		h.Highlights = computeHighlights(proc, q, h.Text, mode)
+		h.Highlights = computeHighlightsWith(proc, q, h.Text, mode, lemmas)
 	}
 	if q.HasWildcard {
 		kept := res.Items[:0]

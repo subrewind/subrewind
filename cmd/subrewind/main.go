@@ -180,6 +180,13 @@ func runServe() error {
 	logger.Info("external language service support enabled (settings key language.url)")
 	app.SetGrammar(langSvc, remoteLang)
 	app.SetTTS(inftts.NewFileCache(filepath.Join(cfg.DataDir, "tts-cache"), logger))
+	// The directory picker: starting points are the well-known media folders of
+	// the account the server runs as (~/Movies, ~/Downloads …) and /Volumes,
+	// with existence decided per request so nothing here can block on an
+	// unmounted volume. SUBREWIND_BROWSABLE_ROOTS confines the picker when the
+	// deployment wants it (the container image sets /media); unset on bare
+	// metal, where media may sit anywhere.
+	app.SetFsBrowse(application.DefaultBrowseCandidates(), cfg.BrowsableRoots)
 
 	// HLS window sessions live under <DataDir>/streams (the previous run's
 	// leftovers are cleared at startup); hardware acceleration comes from

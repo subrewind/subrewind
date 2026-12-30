@@ -170,7 +170,21 @@ func matchSequence(pattern []patternItem, norms []string) bool {
 // with a processor — when any of its lemmas is. Without a processor lemma mode
 // only matches the surface form (the degraded path: "go" does not highlight
 // "went").
+//
+// Lemmas come from lemmaTable, not from the processor directly: that table is
+// built once for the whole page by collectLemmas, because each
+// processor.Lemmatize call is one round trip to the language service
+// (~45 ms on a slow NAS CPU). Asking per token turned a page of hits into
+// hundreds of round trips and made search take seconds. A nil table means
+// "lemma lookups are not available": the processor is nil, or the call
+// failed, and only surface forms highlight.
 func computeHighlights(proc language.Processor, q *search.Query, text string, mode search.Mode) []search.Highlight {
+	return computeHighlightsWith(proc, q, text, mode, nil)
+}
+
+// computeHighlightsWith is computeHighlights with a page-wide lemma table
+// (see collectLemmas). The table maps a folded token text to its lemmas.
+func computeHighlightsWith(proc language.Processor, q *search.Query, text string, mode search.Mode, lemmas lemmaTable) []search.Highlight {
 	toks := tokenizeAll(proc, text)
 	if len(toks) == 0 {
 		return nil
@@ -191,18 +205,74 @@ func computeHighlights(proc language.Processor, q *search.Query, text string, mo
 			out = append(out, search.Highlight{Start: t.start, Length: t.length})
 			continue
 		}
-		if mode == search.ModeLemma && proc != nil {
-			for _, lemma := range proc.Lemmatize([]language.Token{{Text: t.text}}) {
-				for _, l := range lemma.Lemmas {
-					if want[normalizeQueryWord(proc, l)] {
-						out = append(out, search.Highlight{Start: t.start, Length: t.length})
-						break
-					}
+		if mode == search.ModeLemma && lemmas != nil {
+			for _, l := range lemmas[norm] {
+				if want[normalizeQueryWord(proc, l)] {
+					out = append(out, search.Highlight{Start: t.start, Length: t.length})
+					break
 				}
 			}
 		}
 	}
 	return out
+}
+
+// lemmaTable maps a folded token text to the lemmas the processor returned
+// for it. Keyed by the normalized text so the lookup needs no token index
+// bookkeeping across the two passes.
+type lemmaTable map[string][]string
+
+// collectLemmas asks the processor for the lemmas of every token in texts in
+// ONE batch call, so the cost is one language-service round trip per page
+// instead of one per token. Tokens whose normalized form is already a query
+// word are skipped (they highlight on the surface form) and so are tokens
+// with no processor or in exact mode; in those cases nil is returned and
+// lemma lookups are simply unavailable. A failed call also returns nil:
+// highlighting then degrades to surface forms, the same as a missing
+// processor, rather than failing the search.
+func collectLemmas(proc language.Processor, q *search.Query, texts []string, mode search.Mode) lemmaTable {
+	if proc == nil || mode != search.ModeLemma {
+		return nil
+	}
+	want := map[string]bool{}
+	for _, seg := range q.Segments {
+		if seg.IsWildcard {
+			continue
+		}
+		for _, w := range seg.Words {
+			want[normalizeQueryWord(proc, w)] = true
+		}
+	}
+	// Deduplicate by folded text: the same word recurs across cues ("the",
+	// "you"), and the table is keyed by text anyway.
+	seen := map[string]bool{}
+	var tokens []language.Token
+	for _, text := range texts {
+		for _, t := range tokenizeAll(proc, text) {
+			norm := normalizeToken(proc, t.text)
+			if want[norm] || seen[norm] {
+				continue
+			}
+			seen[norm] = true
+			tokens = append(tokens, language.Token{Text: t.text})
+		}
+	}
+	if len(tokens) == 0 {
+		return lemmaTable{}
+	}
+	lemmas := proc.Lemmatize(tokens)
+	if len(lemmas) == 0 {
+		return nil
+	}
+	table := lemmaTable{}
+	for _, l := range lemmas {
+		if l.TokenIndex < 0 || l.TokenIndex >= len(tokens) {
+			continue
+		}
+		key := normalizeToken(proc, tokens[l.TokenIndex].Text)
+		table[key] = append(table[key], l.Lemmas...)
+	}
+	return table
 }
 
 // normalizeQueryWord normalizes a query word on the processor's side (ASCII

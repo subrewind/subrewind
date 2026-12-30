@@ -142,7 +142,7 @@ func TestTTSSpeakEndpoint(t *testing.T) {
 	})
 
 	t.Run("502 tts_upstream_error when upstream rejects", func(t *testing.T) {
-		up, _, _ := fakeTTS(t, 404, []byte(`{"detail":"voice not found"}`))
+		up, _, _ := fakeTTS(t, 404, []byte(`{"error":{"message":"voice not found","type":"invalid_request_error","code":null}}`))
 		setTTS(t, s, token, map[string]any{"url": up.URL})
 		rec, body := rawPost(t, s, token, "/api/v1/tts/speech", map[string]any{"text": "Hi"})
 		if rec.Code != http.StatusBadGateway {

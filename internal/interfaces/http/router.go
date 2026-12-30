@@ -67,10 +67,10 @@ func (s *Server) SetExtensionPath(path string) {
 //
 // Register only orchestrates auth grouping and mounting. The route entries of
 // each domain live in the mountXxx functions of the corresponding handler files
-// (mountIdentity / mountLibrary / mountJobs / mountVideos / mountSubtitles /
-// mountCues / mountSearch / mountSettings / mountThemes / mountOnline /
-// mountGrammar / mountTTS / mountExtension / mountWeb); new routes are added
-// there, not here. Handlers that can fail are handlerFuncs mounted through
+// (mountIdentity / mountLibrary / mountFs / mountJobs / mountVideos /
+// mountSubtitles / mountCues / mountSearch / mountSettings / mountThemes /
+// mountOnline / mountGrammar / mountTTS / mountExtension / mountWeb); new routes
+// are added there, not here. Handlers that can fail are handlerFuncs mounted through
 // s.wrap, which answers a returned error via writeError; only handlers that
 // never fail (openapi.yaml, docs) are plain http.HandlerFuncs.
 //
@@ -134,6 +134,7 @@ func (s *Server) Register(r chi.Router) {
 		authed := api.Group(func(authed chi.Router) {
 			authed.Use(s.auth.Required())
 			s.mountLibrary(authed)
+			s.mountFs(authed)
 			s.mountJobs(authed)
 			s.mountVideos(authed)
 			s.mountSubtitles(authed)
