@@ -421,6 +421,34 @@ func TestCookieSecureEnum(t *testing.T) {
 	}
 }
 
+// LOG_LEVEL accepts only the four level names, case and surrounding whitespace
+// aside; a misspelling is an error rather than a silent fallback to info, which
+// would have the operator reading a log they did not configure.
+func TestLogLevelEnum(t *testing.T) {
+	for v, want := range map[string]string{
+		"debug":   "debug",
+		"info":    "info",
+		"warn":    "warn",
+		"error":   "error",
+		"INFO":    "info",
+		"  Warn ": "warn",
+	} {
+		cleanConfigEnv(t)
+		t.Setenv("SUBREWIND_LOG_LEVEL", v)
+		c, err := Load()
+		if err != nil || c.LogLevel != want {
+			t.Errorf("LOG_LEVEL=%q: level=%v err=%v, want %q", v, c, err, want)
+		}
+	}
+	for _, v := range []string{"warning", "trace", "verbose", "0", "info2"} {
+		cleanConfigEnv(t)
+		t.Setenv("SUBREWIND_LOG_LEVEL", v)
+		if _, err := Load(); err == nil {
+			t.Errorf("LOG_LEVEL=%q must be rejected", v)
+		}
+	}
+}
+
 // The trusted proxy list: comma-separated, tolerant of surrounding whitespace,
 // empty entries dropped.
 func TestTrustedProxies(t *testing.T) {

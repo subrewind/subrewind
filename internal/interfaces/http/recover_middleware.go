@@ -34,7 +34,8 @@ func (s *Server) recoverPanics(next http.Handler) http.Handler {
 				panic(rec)
 			}
 
-			s.errorLogger().Error("http handler panicked",
+			s.errorLogger().ErrorContext(r.Context(), "http handler panicked",
+				"requestId", requestIDOf(r.Context()),
 				"method", r.Method,
 				"path", r.URL.Path,
 				"panic", rec,

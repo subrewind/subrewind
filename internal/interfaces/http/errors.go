@@ -60,10 +60,24 @@ var errPayloadTooLarge = errors.New("payload too large")
 //	domain.ErrUnsupported         → 422 unsupported
 //	anything else                 → 500 internal_error
 //
-// A 500 is also logged with the request that caused it, and its body carries the
-// fixed internalErrorMessage instead of err.Error(): the cause is an internal
-// one (SQL error, nil map, a wrapped path) and would tell the client more about
-// the server than it can act on, so the log is the only place it goes.
+// Every 5xx is logged with the request that caused it: the access-log line
+// carries the exchange but not the cause, so the cause would otherwise be lost.
+// A 500 is Error (a server fault the operator must look at); the other 5xx
+// (502/503/504, upstream and availability errors) are Warn. Both carry the
+// request id the access log assigned, which is what ties the lines together.
+//
+// No 5xx body repeats err.Error(). A 500 answers the fixed
+// internalErrorMessage: the cause is an internal one (SQL error, nil map, a
+// wrapped path) and would tell the client more about the server than it can act
+// on. A 502/503/504 answers serverErrorMessage — which system failed and how
+// (unavailable, timed out, answered with an error), not what the failure was:
+// the user acts on "the language service is down", while "language upstream
+// returned 404: <512 bytes of the upstream's body>" is a detail for the log,
+// where it cannot be used to probe the server's dependencies. The error itself
+// still travels to the log in full, so nothing is lost by not sending it.
+//
+// 4xx keeps the error's own message (the caller has to know what to fix) and is
+// not logged here at all — the access log already has it at Info.
 func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	code, status := "internal_error", http.StatusInternalServerError
 	switch {
@@ -119,16 +133,52 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 		code, status = "unsupported", http.StatusUnprocessableEntity
 	}
 	message := err.Error()
-	if status == http.StatusInternalServerError {
-		s.errorLogger().Error("http request failed",
+	switch {
+	case status == http.StatusInternalServerError:
+		s.errorLogger().ErrorContext(r.Context(), "http request failed",
+			"requestId", requestIDOf(r.Context()),
 			"method", r.Method,
 			"path", r.URL.Path,
 			"code", code,
+			"status", status,
 			"err", err,
 		)
 		message = internalErrorMessage
+	case status >= http.StatusInternalServerError:
+		s.errorLogger().WarnContext(r.Context(), "http request failed",
+			"requestId", requestIDOf(r.Context()),
+			"method", r.Method,
+			"path", r.URL.Path,
+			"code", code,
+			"status", status,
+			"err", err,
+		)
+		message = serverErrorMessage(code)
 	}
 	_ = writeJSON(w, status, ErrorBody{Code: code, Message: message})
+}
+
+// serverErrorMessage is the client-facing text of a 5xx answer: which system
+// failed and how, in the words of the contract. It names the dependency (the
+// language service, the TTS service, this server's playback sessions) and the
+// kind of failure, because that is what the user can act on — and nothing
+// else, because the rest is the log's job (see writeError).
+func serverErrorMessage(code string) string {
+	switch code {
+	case "too_many_streams":
+		return "too many concurrent streams; retry later"
+	case "language_service_unavailable":
+		return "language service is unavailable"
+	case "language_upstream_timeout":
+		return "language service timed out"
+	case "language_upstream_error":
+		return "language service returned an error"
+	case "tts_upstream_timeout":
+		return "tts service timed out"
+	case "tts_upstream_error":
+		return "tts service returned an error"
+	}
+	return internalErrorMessage
 }
 
 // isLanguageUpstreamTimeout reports a timeout of the external language service

@@ -25,6 +25,7 @@ import (
 	infauth "github.com/subrewind/subrewind/internal/infrastructure/auth"
 	inflang "github.com/subrewind/subrewind/internal/infrastructure/language/en"
 	ls "github.com/subrewind/subrewind/internal/infrastructure/languageservice"
+	inflog "github.com/subrewind/subrewind/internal/infrastructure/logging"
 	infmedia "github.com/subrewind/subrewind/internal/infrastructure/media"
 	"github.com/subrewind/subrewind/internal/infrastructure/platform"
 	infsq "github.com/subrewind/subrewind/internal/infrastructure/sqlite"
@@ -169,6 +170,7 @@ func runServe() error {
 	// external service is never used for the lemma index — the subprocess above
 	// remains the only lemma source.
 	remoteLang := ls.NewRemoteManager()
+	remoteLang.SetLogger(logger)
 	logger.Info("external language service support enabled (settings key language.url)")
 	app.SetGrammar(langSvc, remoteLang)
 	app.SetTTS(inftts.NewFileCache(filepath.Join(cfg.DataDir, "tts-cache"), logger))
@@ -252,8 +254,17 @@ func runServe() error {
 	return nil
 }
 
-// setupLogger builds the logger: level from SUBREWIND_LOG_LEVEL, and an empty
-// SUBREWIND_LOG_FILE means text on stdout while a non-empty one appends JSON to that file.
+// logRetentionDays is how many days of log files are kept: today and the six
+// before it. A week is long enough to compare "it worked on Tuesday" against
+// today's failure and short enough that a server left running cannot fill the
+// disk.
+const logRetentionDays = 7
+
+// setupLogger builds the logger: level from SUBREWIND_LOG_LEVEL (config.Load
+// has already rejected anything but the four names, so the switch cannot fall
+// through), and an empty SUBREWIND_LOG_FILE means text on stdout while a
+// non-empty one appends JSON to that file — one file per day, the older ones
+// deleted at startup.
 func setupLogger(cfg *config.Config) (*slog.Logger, func(), error) {
 	level := slog.LevelInfo
 	switch cfg.LogLevel {
@@ -269,18 +280,12 @@ func setupLogger(cfg *config.Config) (*slog.Logger, func(), error) {
 		h := slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level})
 		return slog.New(h), noop, nil
 	}
-	// The log dir usually does not exist yet on first start.
-	if dir := filepath.Dir(cfg.LogFile); dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return nil, noop, fmt.Errorf("create log dir: %w", err)
-		}
-	}
-	f, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	w, err := inflog.NewDailyWriter(cfg.LogFile, logRetentionDays)
 	if err != nil {
 		return nil, noop, err
 	}
-	h := slog.NewJSONHandler(f, &slog.HandlerOptions{Level: level})
-	return slog.New(h), func() { _ = f.Close() }, nil
+	h := slog.NewJSONHandler(w, &slog.HandlerOptions{Level: level})
+	return slog.New(h), func() { _ = w.Close() }, nil
 }
 
 // findLanguageServiceScript locates server.py next to the executable first (deployments ship

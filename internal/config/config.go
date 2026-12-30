@@ -164,6 +164,15 @@ func Load() (*Config, error) {
 	default:
 		return nil, fmt.Errorf("SUBREWIND_COOKIE_SECURE: %q", c.CookieSecure)
 	}
+	// A misspelled level is a configuration error rather than a silent fallback
+	// to info: whoever asked for "warning" and got info would read a log that is
+	// not the one they configured, and would not know it.
+	switch l := strings.ToLower(strings.TrimSpace(c.LogLevel)); l {
+	case "debug", "info", "warn", "error":
+		c.LogLevel = l
+	default:
+		return nil, fmt.Errorf("SUBREWIND_LOG_LEVEL: %q (want debug, info, warn or error)", c.LogLevel)
+	}
 	if v := os.Getenv("SUBREWIND_TRUSTED_PROXIES"); v != "" {
 		for _, s := range strings.Split(v, ",") {
 			if s = strings.TrimSpace(s); s != "" {

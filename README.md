@@ -8,7 +8,7 @@ SubRewind 是一个自托管的英语学习系统，本仓库是它的**服务�
 
 ```
 浏览器（subrewind-web）
-    │ HTTP（OpenAPI 契约 v1.1.0）
+    │ HTTP（OpenAPI 契约 v1.3.0）
     ▼
 subrewind 服务端（Go，本仓库）──── 子进程 ────> 语言服务（Python 3.11 + spaCy，只听回环）
     │            │
@@ -47,8 +47,8 @@ npm run dev
 | `SUBREWIND_ADDR` | `127.0.0.1:28744` | HTTP 监听地址 |
 | `SUBREWIND_DATA_DIR` | `./data` | 数据目录（db / secrets / tts-cache / streams / logs） |
 | `SUBREWIND_EXTENSION_PATH` | `<数据目录>/extension/subrewind-extension.zip` | 浏览器扩展包（zip）路径，供 `GET /api/v1/extension/download` 下载（免鉴权）；文件缺失不算启动错误，端点回 404。换包后 ETag 按内容重算，无需重启 |
-| `SUBREWIND_LOG_LEVEL` | `info` | debug / info / warn / error。`info` 下记录 4xx 访问日志、5xx 与 panic 的错误日志（含原因）；2xx / 3xx 访问日志只在 `debug` 下记录 |
-| `SUBREWIND_LOG_FILE` | 未设 | 未设写 stdout（文本）；设了追加写该文件（JSON） |
+| `SUBREWIND_LOG_LEVEL` | `info` | debug / info / warn / error（大小写不敏感）；其它值启动报错，不静默回退。访问日志是 Info：每个业务请求一行（媒体数据接口除外），含请求 / 响应头与正文（凭据头与上游 URL 中的凭据脱敏，正文各截断在 64 KiB），所以 `warn` 以上会整份丢失访问记录；5xx 与 panic 的错误日志另记（含原因，凭 `requestId` 与访问日志关联） |
+| `SUBREWIND_LOG_FILE` | 未设 | 未设写 stdout（文本）；设了只取它的**目录**，自身的文件名被忽略，按天写 JSON 到 `<目录>/subrewind-<YYYY-MM-DD>.log`（配成 `logs/app.log`、`logs/subrewind.log` 还是以分隔符结尾的 `logs/`，写出来的都是该目录下的 `subrewind-<日期>.log`），跨天在首次写入时切换，保留 7 天（今天 + 前 6 天，超期文件在启动时与跨天切换时清理），不按大小轮转。文件权限 `0600`——日志含请求与响应正文 |
 | `SUBREWIND_COOKIE_SECURE` | `auto` | Cookie Secure 位；auto 按请求是否 TLS 判定，也可 true / false |
 | `SUBREWIND_TOKEN_TTL` | `336h` | 令牌有效期（= 14 天，接受 `14d` 写法） |
 | `SUBREWIND_TOKEN_RENEW_AFTER` | `24h` | 续发间隔，必须小于 TTL |

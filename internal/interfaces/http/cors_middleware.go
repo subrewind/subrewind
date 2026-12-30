@@ -61,9 +61,11 @@ func (c *cors) handle(next http.Handler) http.Handler {
 		// credentials. The whitelist matches entries exactly, so echoing is safe.
 		h.Set("Access-Control-Allow-Origin", origin)
 		h.Set("Access-Control-Allow-Credentials", "true")
-		// The renewed token comes back via the X-SubRewind-Token header; without
-		// exposing it, page scripts cannot read it cross-origin.
-		h.Set("Access-Control-Expose-Headers", TokenRenewedHeader)
+		// The renewed token comes back via the X-SubRewind-Token header and the
+		// request id via X-Request-Id; without exposing them, page scripts cannot
+		// read them cross-origin — and a user could not quote the id the server's
+		// log is correlated by.
+		h.Set("Access-Control-Expose-Headers", TokenRenewedHeader+", "+requestIDHeader)
 		// The response varies with Origin; tell caches not to reuse one origin's
 		// answer for another.
 		h.Add("Vary", "Origin")

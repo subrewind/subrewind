@@ -11,6 +11,7 @@ info:
     - Error bodies are uniformly `{"code","message"}`; success and failure are expressed by the HTTP status code, whose semantics are strict — errors are never wrapped in a 200.
     - Route-level failures carry the same `Error` body: an unknown path answers `404` with code `not_found`, and an unregistered method on a contract path answers `405` with code `method_not_allowed`.
     - Highlight ranges are counted in UTF-16 code units.
+    - Every response carries an `X-Request-Id` header: the id the server's access log assigned to the request. Quote it when reporting a failure — it is what correlates a client-side error with the server log.
     - Playback is "decide the tier from the client's capabilities when playback is requested + HLS window streaming on the fly" (`POST /videos/{id}/play`); there is no "transcode first, play later" job and no output cache, and `Video` carries no `playback`.
     - **Contract changes are made in place and shipped to every client together; there is no `/v2`**: a breaking change bumps the major version of `info.version`, and clients check the major version during the handshake (`system-info.contractVersion`). New endpoints and new optional fields do not bump the major version.
     - **The source of subtitle data is the cues of a subtitle set (`subtitle-sets`), not subtitle files.** Subtitle files are merely import sources (`subtitle-candidates`); whether a source file changes afterwards does not trigger an automatic re-import (see `sourceChanged`).

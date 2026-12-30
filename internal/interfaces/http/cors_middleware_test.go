@@ -51,8 +51,8 @@ func TestCORSAllowedOriginGetsHeaders(t *testing.T) {
 	if got := h.Get("Access-Control-Allow-Credentials"); got != "true" {
 		t.Errorf("Allow-Credentials = %q, want true (cookie channel needs it)", got)
 	}
-	if got := h.Get("Access-Control-Expose-Headers"); got != TokenRenewedHeader {
-		t.Errorf("Expose-Headers = %q, want %s so the page script can read the renewed token", got, TokenRenewedHeader)
+	if got := h.Get("Access-Control-Expose-Headers"); got != TokenRenewedHeader+", "+requestIDHeader {
+		t.Errorf("Expose-Headers = %q, want %s and %s so the page script can read them", got, TokenRenewedHeader, requestIDHeader)
 	}
 	if got := h.Get("Vary"); !strings.Contains(got, "Origin") {
 		t.Errorf("Vary = %q, must contain Origin (response differs per origin)", got)

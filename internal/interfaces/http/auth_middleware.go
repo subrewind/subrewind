@@ -239,13 +239,23 @@ func (a *Authenticator) isTLS(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	remote := net.ParseIP(stripPort(r.RemoteAddr))
-	if remote == nil {
+	if !a.isTrustedProxy(stripPort(r.RemoteAddr)) {
+		return false
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// isTrustedProxy reports whether addr (an IP without port) is one of the
+// configured trusted proxies, i.e. whether the forwarding headers on a request
+// it sent may be believed. An unparsable address is never trusted.
+func (a *Authenticator) isTrustedProxy(addr string) bool {
+	ip := net.ParseIP(addr)
+	if ip == nil {
 		return false
 	}
 	for _, ipnet := range a.trustedProxies {
-		if ipnet.Contains(remote) {
-			return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+		if ipnet.Contains(ip) {
+			return true
 		}
 	}
 	return false
