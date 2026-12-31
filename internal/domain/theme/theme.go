@@ -22,8 +22,8 @@ import (
 
 // Mode is a theme's light/dark mode. It decides native control appearance
 // (color-scheme) and whether the dark variants apply in clients: a colorful
-// theme on a dark base must be marked dark, or clients draw light-styled
-// control outlines and overlays on top of it.
+// theme on a dark base (solarized) must be marked dark, or clients draw
+// light-styled control outlines and overlays on top of it.
 type Mode string
 
 const (
@@ -42,14 +42,15 @@ type Theme struct {
 	OwnerID domain.OwnerID
 	// Name is the user-chosen name, 1–30 characters after trimming surrounding
 	// whitespace (counted in characters). The built-in themes' names are stored
-	// here too (fixed "深色 / 浅色 / 彩色"), never translated with the UI language.
+	// here too (fixed "dark / light / solarized"), shown as is and never
+	// translated with the UI language.
 	Name string
 	Mode Mode
 	// Tokens is the full token set (not an overlay relative to some base): if a
 	// built-in theme is improved later, saved themes must not follow. The cost is
 	// predictability — the colors the user saw on save stay the colors forever.
 	Tokens Tokens
-	// Builtin marks a built-in theme ("深色 / 浅色 / 彩色", seeded by Seed): it
+	// Builtin marks a built-in theme ("dark / light / solarized", seeded by Seed): it
 	// cannot be renamed, recolored, or deleted. The protection lives in the
 	// application layer (Update / Delete refuse); the repository only stores and
 	// loads the flag.

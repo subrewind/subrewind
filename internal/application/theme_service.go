@@ -119,7 +119,7 @@ func (s *ThemeService) Delete(ctx domain.Context, owner domain.OwnerID, id int64
 	return s.repo.DeleteByID(ctx, owner, id)
 }
 
-// Seed writes the three builtin themes (dark / light / colorful, see
+// Seed writes the three builtin themes (dark / light / solarized, see
 // BuiltinThemes) for an owner. Idempotent: a preset whose name already exists
 // is skipped, and since users cannot edit builtin themes this check cannot be
 // defeated by user actions. When called inside a transaction it reuses the
@@ -193,21 +193,22 @@ func lower(s string) string {
 }
 
 // BuiltinThemes are the three themes seeded into the database (Seed sets the
-// builtin flag; the slice order is the display order). Names are stored in
-// Chinese and are not translated with the UI language; the palettes are
-// compiled in, visible as soon as the software is installed (bootstrap). Dark
-// and light mirror the same-named blocks in the web client's themes.css — the
-// two must stay in sync: the CSS only backstops the bootstrap script's first
-// frame, runtime rendering reads these rows. Colorful is a Solarized dark
-// cyan style. Dark always comes first: it is the web client's default and
-// fallback theme.
+// builtin flag; the slice order is the display order). Names are English and
+// shown as is, not translated with the UI language (a theme name is a proper
+// noun, the same as the names users type for their own themes); the palettes
+// are compiled in, visible as soon as the software is installed (bootstrap).
+// Dark and light mirror the same-named blocks in the web client's themes.css —
+// the two must stay in sync: the CSS only backstops the bootstrap script's
+// first frame, runtime rendering reads these rows. Solarized is the Solarized
+// dark cyan palette. Dark always comes first: it is the web client's default
+// and fallback theme.
 var BuiltinThemes = []struct {
 	Name   string
 	Mode   theme.Mode
 	Tokens theme.Tokens
 }{
 	{
-		Name: "深色", Mode: theme.ModeDark,
+		Name: "dark", Mode: theme.ModeDark,
 		Tokens: theme.Tokens{
 			"--background": "#0a0a0a", "--card": "#171717", "--foreground": "#fafafa",
 			"--primary": "#5040ba", "--brand": "#709bff", "--active": "#1e1e20",
@@ -215,7 +216,7 @@ var BuiltinThemes = []struct {
 		},
 	},
 	{
-		Name: "浅色", Mode: theme.ModeLight,
+		Name: "light", Mode: theme.ModeLight,
 		Tokens: theme.Tokens{
 			"--background": "#ffffff", "--card": "#e0efff", "--foreground": "#0a0a0a",
 			"--primary": "#005da2", "--brand": "#0074ad", "--active": "#cce9ff",
@@ -223,7 +224,7 @@ var BuiltinThemes = []struct {
 		},
 	},
 	{
-		Name: "彩色", Mode: theme.ModeDark,
+		Name: "solarized", Mode: theme.ModeDark,
 		Tokens: theme.Tokens{
 			"--background": "#002b36", "--card": "#023643", "--foreground": "#ffffff",
 			"--primary": "#02699c", "--brand": "#ffff00", "--active": "#07202c",
