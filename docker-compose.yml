@@ -21,7 +21,7 @@ services:
       # 媒体目录（视频、字幕）。必须只读挂载（行尾 :ro），挂到容器的 /media
       # 下面；可以有多个，各起一个名字。挂好后到网页端「设置 → 字幕检索」里
       # 登记的是冒号右边的容器内路径（如 /media/series），不是宿主机路径：
-      #   - /volume1/video:/media/series:ro
+      # - /volume1/video:/media/series:ro
     environment:
       SUBREWIND_TTS_URL: http://kokoro:7100
       SUBREWIND_LANGUAGE_URL: http://language:7119
