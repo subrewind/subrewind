@@ -33,7 +33,11 @@ import (
 // fixed name, so they are listed rather than served from a catch-all: the
 // catch-all would have to fall back to index.html for unknown paths, and an
 // unknown path must keep answering the contract's JSON 404 (route_errors_test).
-var webStaticPaths = []string{"/favicon.png"}
+// /downloads/subrewind-extension.zip is the browser extension package the
+// online-videos page links: the build injects it into the client's public/
+// directory (build/release.sh), so a deployment that never injected it answers
+// 404 here and the page says so instead of offering a dead link.
+var webStaticPaths = []string{"/favicon.png", "/downloads/subrewind-extension.zip"}
 
 // webPagePaths are the client's routes (src/app/PageKeeper.tsx). A GET on any
 // of them answers index.html; anything else under / stays a JSON 404, so a
