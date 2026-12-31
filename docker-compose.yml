@@ -1,0 +1,67 @@
+#   docker compose up -d
+# Browser: http://<host>:7101
+services:
+  subrewind:
+    image: subrewind/subrewind:0.0.1
+    container_name: subrewind
+    user: "0:0"
+    ports:
+      - "7101:7101"
+    volumes:
+      # 【必填】数据目录：数据库、账号、TTS 缓存、日志都存这里，不挂载的话
+      # 数据写进容器层，容器一删就全丢。两种写法二选一，改这一处即可：
+      # 1) 命名卷（下面这行，开箱即用）：docker 自动管理、无需准备目录；
+      #    数据实际位置用 `docker volume inspect subrewind-data` 查看
+      - subrewind-data:/data
+      # 2) bind mount（想指定存储位置、便于备份时用）：目录必须真实存在；
+      #    用它就把上面命名卷那行删掉，然后修改冒号前的路径，改为你自己的
+      #    真实路径
+      # - /volume1/docker/subrewind:/data
+      #
+      # 媒体目录（视频、字幕）。必须只读挂载（行尾 :ro），挂到容器的 /media
+      # 下面；可以有多个，各起一个名字。挂好后到网页端「设置 → 字幕检索」里
+      # 登记的是冒号右边的容器内路径（如 /media/series），不是宿主机路径：
+      #   - /volume1/video:/media/series:ro
+    environment:
+      SUBREWIND_TTS_URL: http://kokoro:7100
+      SUBREWIND_LANGUAGE_URL: http://language:7119
+    depends_on:
+      kokoro:
+        condition: service_healthy
+      language:
+        condition: service_healthy
+    restart: unless-stopped
+    # 硬件转码（可选）。默认关闭 = CPU 软编（libx264），任何机器都能跑；
+    # 播放需要转码时每个会话约占 1 个 CPU 核。要省 CPU 就按你的硬件选一档，
+    # 两处一起解开（devices 把 GPU 递进容器，SUBREWIND_HWACCEL 告诉服务端用
+    # 哪种编码器；值拼错服务端启动会报错，不会静默退回软编）：
+    #
+    # Intel/AMD 核显或独显（Linux 宿主机，含多数 x86 NAS）：
+    #   devices:
+    #     - /dev/dri/renderD128:/dev/dri/renderD128
+    #   environment:
+    #     SUBREWIND_HWACCEL: vaapi          # Intel 也可试 qsv（同卡二选一）
+    #
+    # NVIDIA 显卡（Linux 宿主机，还需宿主机装好驱动 + NVIDIA Container Toolkit）：
+    #   environment:
+    #     SUBREWIND_HWACCEL: nvenc          # 无需 devices 行，runtime 自动挂 GPU
+    #
+    # 怎么确认生效：解开后 `docker compose up -d`，播一段需要转码的视频，
+    # `docker logs subrewind` 里 ffmpeg 命令行应出现 h264_vaapi / h264_qsv /
+    # h264_nvenc；转码失败（日志里 `Unknown encoder` 或会话开不出来）就回退
+    # 软编：删掉这两处注释即可。
+    #
+    # macOS 的 Docker Desktop / 不带核显的机器 / 从不触发转码的用法：保持注释。
+
+  kokoro:
+    image: subrewind/subrewind-kokoro:0.0.1-fp32
+    container_name: subrewind-kokoro
+    restart: unless-stopped
+
+  language:
+    image: subrewind/subrewind-language:0.0.1-trf
+    container_name: subrewind-language
+    restart: unless-stopped
+
+volumes:
+  subrewind-data:
