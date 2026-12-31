@@ -24,10 +24,10 @@ SQLite 数据目录（db / secrets / tts-cache / streams / logs）
 前置：Go、Node ≥ 24、Python 3.11；`ffmpeg` 与 `ffprobe`（扫描探测、内嵌字幕抽取与 HLS 窗口会话需要；原文件直出档不需要，缺失时这三项分别降级）。
 
 ```bash
-# 1. 服务端（127.0.0.1:28744，数据目录 ./data）
+# 1. 服务端（127.0.0.1:28744，数据目录 ./data，日志 ./data/logs/subrewind-<日期>.log）
 cd subrewind
 go build -o subrewind ./cmd/subrewind
-./subrewind serve
+SUBREWIND_LOG_FILE=./data/logs/ SUBREWIND_LANGUAGESERVICE_PYTHON=.venv/bin/python ./subrewind serve
 
 # 2. 网页端（35307，/api 代理到 28744），见 subrewind-web 仓库
 cd ../subrewind-web
