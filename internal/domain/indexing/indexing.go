@@ -291,6 +291,11 @@ type JobRepository interface {
 	// ListInterrupted lists every interrupted job across owners (startup
 	// recovery re-queues them).
 	ListInterrupted(ctx domain.Context) ([]Job, error)
+	// CountActiveAcrossOwners counts the queued and running jobs of every
+	// owner. A restore replaces every owner's data and its shutdown would wait
+	// on a running job, so the guard before it is global rather than per
+	// owner like CountActive.
+	CountActiveAcrossOwners(ctx domain.Context) (int64, error)
 }
 
 // CueLemmaScope is the range of a lemma query. The zero value means no filter

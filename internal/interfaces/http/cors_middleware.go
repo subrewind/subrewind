@@ -86,8 +86,9 @@ func (c *cors) handle(next http.Handler) http.Handler {
 
 // allowedMethods is every method the contract uses. Preflights answer with a
 // fixed set, which is more robust than echoing the request's method (the browser
-// only checks membership).
-const allowedMethods = "GET, POST, PATCH, DELETE, OPTIONS"
+// only checks membership). PUT is the restore (PUT /backup replaces the whole
+// data set).
+const allowedMethods = "GET, POST, PATCH, PUT, DELETE, OPTIONS"
 
 // allowedHeaders echoes the preflight's Access-Control-Request-Headers (only
 // what the requester declared it needs); when nothing was declared, a default

@@ -103,16 +103,25 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 			return
 		}
 
-		reqBody, reqTruncated, reqFailed := snapshotRequestBody(r)
+		// A binary upload body is handed to the handler untouched: the
+		// snapshot would read up to the cap into memory for a prefix no one
+		// can read, and the handler streams the body to disk itself.
+		var reqBody []byte
+		var reqTruncated, reqFailed, reqOmitted bool
+		if isBinaryRequestBodyPath(r.Method, r.URL.Path) {
+			reqOmitted = true
+		} else {
+			reqBody, reqTruncated, reqFailed = snapshotRequestBody(r)
+		}
 		rec := &statusRecorder{
 			ResponseWriter: w,
 			status:         http.StatusOK,
-			capture:        !isBinaryResponsePath(r.URL.Path),
+			capture:        !isBinaryResponsePath(r.Method, r.URL.Path),
 		}
 		start := time.Now()
 		served := false
 		defer func() {
-			s.logAccess(r, rec, id, reqBody, reqTruncated, reqFailed, start, served)
+			s.logAccess(r, rec, id, reqBody, reqTruncated, reqFailed, reqOmitted, start, served)
 		}()
 		next.ServeHTTP(rec, r)
 		served = true
@@ -122,7 +131,7 @@ func (s *Server) logRequests(next http.Handler) http.Handler {
 // logAccess writes the access line. It runs in a defer, so it must not panic:
 // every value it touches was captured before the handler ran or is guarded by
 // the recorder itself.
-func (s *Server) logAccess(r *http.Request, rec *statusRecorder, id string, reqBody []byte, reqTruncated, reqFailed bool, start time.Time, served bool) {
+func (s *Server) logAccess(r *http.Request, rec *statusRecorder, id string, reqBody []byte, reqTruncated, reqFailed, reqOmitted bool, start time.Time, served bool) {
 	attrs := []any{
 		"requestId", id,
 		"method", r.Method,
@@ -141,6 +150,9 @@ func (s *Server) logAccess(r *http.Request, rec *statusRecorder, id string, reqB
 	}
 	if reqFailed {
 		attrs = append(attrs, "reqBodyError", true)
+	}
+	if reqOmitted {
+		attrs = append(attrs, "reqBodyOmitted", true)
 	}
 	if rec.truncated {
 		attrs = append(attrs, "respBodyTruncated", true)
@@ -180,12 +192,26 @@ func isMediaPath(p string) bool {
 		strings.HasSuffix(p, ".m4s")
 }
 
-// isBinaryResponsePath reports whether p answers with a body no log line can
-// describe although the call itself is a business operation. The speech
-// endpoint's answer is WAV audio: its status, headers and timing belong in the
-// log, 64 KiB of PCM does not.
-func isBinaryResponsePath(p string) bool {
-	return p == "/api/v1/tts/speech"
+// isBinaryResponsePath reports whether a request answers with a body no log
+// line can describe although the call itself is a business operation. The
+// speech endpoint's answer is WAV audio and the backup export's is a zip;
+// their status, headers and timing belong in the log, 64 KiB of PCM or
+// archive bytes do not. The restore's answer is JSON and stays in the log
+// whole, so the backup path is only binary on GET.
+func isBinaryResponsePath(method, p string) bool {
+	return p == "/api/v1/tts/speech" || (p == backupPath && method == http.MethodGet)
+}
+
+// backupPath is the export / restore endpoint.
+const backupPath = "/api/v1/backup"
+
+// isBinaryRequestBodyPath reports whether a request carries a body the log
+// must not even snapshot: the restore upload is a zip of the whole database,
+// binary and possibly gigabytes. The line is still written — a restore is
+// exactly the operation an operator wants on record — with the body omitted
+// and flagged so.
+func isBinaryRequestBodyPath(method, p string) bool {
+	return p == backupPath && method == http.MethodPut
 }
 
 // snapshotRequestBody reads the request body for the access log and hands it

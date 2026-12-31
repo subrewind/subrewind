@@ -15,6 +15,7 @@ import (
 
 	"github.com/subrewind/subrewind/internal/application"
 	"github.com/subrewind/subrewind/internal/domain"
+	"github.com/subrewind/subrewind/internal/domain/backup"
 	"github.com/subrewind/subrewind/internal/domain/grammar"
 	"github.com/subrewind/subrewind/internal/domain/tts"
 )
@@ -51,6 +52,11 @@ var errPayloadTooLarge = errors.New("payload too large")
 //	ErrUnsupportedPageURL         → 422 unsupported_page_url
 //	ErrUnsupportedSubtitleFormat  → 422 unsupported_subtitle_format
 //	ErrSubtitleParseFailed        → 422 subtitle_parse_failed
+//	backup.ErrRestorePending      → 409 restore_pending
+//	backup.ErrRestoreBusy         → 409 restore_busy
+//	backup.ErrBackupSchemaTooNew  → 422 backup_schema_too_new
+//	backup.ErrInvalidBackup       → 422 invalid_backup
+//	backup.ErrBackupCorrupt       → 422 backup_corrupt
 //	errPayloadTooLarge            → 413 payload_too_large
 //	domain.ErrNotFound            → 404 not_found
 //	domain.ErrConflict            → 409 conflict
@@ -121,6 +127,22 @@ func (s *Server) writeError(w http.ResponseWriter, r *http.Request, err error) {
 	// not an upstream, but the same "it did not answer" meaning as 504 below.
 	case errors.Is(err, application.ErrBrowseTimeout):
 		code, status = "browse_timeout", http.StatusGatewayTimeout
+	// Backup / restore carry their own codes so the client can tell "wait for
+	// the job" (restore_busy) from "a restore is already on its way"
+	// (restore_pending) from "this archive is not one of ours" (invalid_backup)
+	// from "it is ours but broken" (backup_corrupt) from "written by a newer
+	// server" (backup_schema_too_new). None is an alias of a generic domain
+	// error, so they are matched by identity ahead of the generic branches.
+	case errors.Is(err, backup.ErrRestorePending):
+		code, status = "restore_pending", http.StatusConflict
+	case errors.Is(err, backup.ErrRestoreBusy):
+		code, status = "restore_busy", http.StatusConflict
+	case errors.Is(err, backup.ErrBackupSchemaTooNew):
+		code, status = "backup_schema_too_new", http.StatusUnprocessableEntity
+	case errors.Is(err, backup.ErrInvalidBackup):
+		code, status = "invalid_backup", http.StatusUnprocessableEntity
+	case errors.Is(err, backup.ErrBackupCorrupt):
+		code, status = "backup_corrupt", http.StatusUnprocessableEntity
 	case errors.Is(err, errPayloadTooLarge):
 		code, status = "payload_too_large", http.StatusRequestEntityTooLarge
 	case errors.Is(err, domain.ErrNotFound):

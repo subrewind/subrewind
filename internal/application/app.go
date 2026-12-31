@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/subrewind/subrewind/internal/domain"
+	"github.com/subrewind/subrewind/internal/domain/backup"
 	"github.com/subrewind/subrewind/internal/domain/identity"
 	"github.com/subrewind/subrewind/internal/domain/indexing"
 	"github.com/subrewind/subrewind/internal/domain/library"
@@ -67,6 +68,11 @@ type App struct {
 	// points to probe and the boundary (SUBREWIND_BROWSABLE_ROOTS) are wiring
 	// decisions; left nil the picker endpoints answer 422 unsupported.
 	Fs *FsBrowseService
+	// Backup is the backup / restore use case. Built only through SetBackup:
+	// the exporter and restorer are the SQLite store (infrastructure), the
+	// data directory and the upload limit are wiring decisions. Left nil the
+	// backup endpoints answer 422 unsupported.
+	Backup *BackupService
 
 	// Repos aggregates repositories. The interfaces layer never touches it (it
 	// goes through the use-case fields above); the runner stages use it
@@ -131,6 +137,26 @@ func (a *App) SetTTS(cache domaintts.Cache) {
 // endpoints answer 422 unsupported.
 func (a *App) SetFsBrowse(candidates []library.BrowseCandidate, roots []string) {
 	a.Fs = NewFsBrowseService(a.Repos.Dirs, candidates, roots)
+}
+
+// SetBackup injects the backup / restore use case: exporter and restorer are
+// the database store (one object in production), dataDir is where the restore
+// working directory and the rollback copy live, maxBytes bounds an upload (0
+// = the interface layer's default). The "is a job running" check reads the
+// job repository across every owner, since a restore replaces every owner's
+// data. Call during wiring; without it app.Backup stays nil and the backup
+// endpoints answer 422 unsupported.
+func (a *App) SetBackup(exporter backup.Exporter, restorer backup.Restorer, dataDir string, maxBytes int64) {
+	a.Backup = NewBackupService(exporter, restorer, dataDir, maxBytes, a.anyJobActive, a.clock)
+	if a.logger != nil {
+		a.Backup.SetLogger(a.logger)
+	}
+}
+
+// anyJobActive reports whether any owner has a queued or running job.
+func (a *App) anyJobActive(ctx domain.Context) (bool, error) {
+	n, err := a.Repos.Jobs.CountActiveAcrossOwners(ctx)
+	return n > 0, err
 }
 
 // SetPlayback wires the HLS window sessions: session root directory, the ffmpeg

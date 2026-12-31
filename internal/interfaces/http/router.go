@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 
@@ -35,6 +36,15 @@ type Server struct {
 	// logger records HTTP-layer events (500s, recovered panics, the access log);
 	// nil discards them, see errorLogger.
 	logger *slog.Logger
+	// backupMaxBytes bounds a restore upload (SUBREWIND_BACKUP_MAX_BYTES; 0 =
+	// DefaultBackupMaxBytes). restart is the process's self-restart request,
+	// fired once after a restore has been staged and the 202 written; nil
+	// (tests) leaves a staged restore waiting for the next restart. The use
+	// case itself is app.Backup (SetBackup on the App).
+	backupMaxBytes int64
+	restart        func()
+	restartMu      sync.Mutex
+	restartRequested bool
 }
 
 // NewServer builds a Server. The OpenAPI contract is embedded into the binary by
@@ -62,6 +72,14 @@ func (s *Server) SetExtensionPath(path string) {
 	s.extensionPath = path
 }
 
+// SetBackupLimits wires the restore upload limit (SUBREWIND_BACKUP_MAX_BYTES;
+// 0 = DefaultBackupMaxBytes) and the self-restart request the handler fires
+// once the 202 is out. The use case itself is injected with App.SetBackup.
+func (s *Server) SetBackupLimits(maxBytes int64, restart func()) {
+	s.backupMaxBytes = maxBytes
+	s.restart = restart
+}
+
 // Register registers every route (all contract paths plus /api/docs and the
 // web client's static routes).
 //
@@ -69,10 +87,11 @@ func (s *Server) SetExtensionPath(path string) {
 // each domain live in the mountXxx functions of the corresponding handler files
 // (mountIdentity / mountLibrary / mountFs / mountJobs / mountVideos /
 // mountSubtitles / mountCues / mountSearch / mountSettings / mountThemes /
-// mountOnline / mountGrammar / mountTTS / mountExtension / mountWeb); new routes
-// are added there, not here. Handlers that can fail are handlerFuncs mounted through
-// s.wrap, which answers a returned error via writeError; only handlers that
-// never fail (openapi.yaml, docs) are plain http.HandlerFuncs.
+// mountOnline / mountGrammar / mountTTS / mountBackup / mountExtension /
+// mountWeb); new routes are added there, not here. Handlers that can fail are
+// handlerFuncs mounted through s.wrap, which answers a returned error via
+// writeError; only handlers that never fail (openapi.yaml, docs) are plain
+// http.HandlerFuncs.
 //
 // The three auth surfaces are separate chi subrouters:
 //   - root: fully anonymous (openapi.yaml, docs, the extension download);
@@ -145,6 +164,7 @@ func (s *Server) Register(r chi.Router) {
 			s.mountOnline(authed)
 			s.mountGrammar(authed)
 			s.mountTTS(authed)
+			s.mountBackup(authed)
 		})
 		s.mountIdentity(api, authed)
 	})

@@ -56,9 +56,20 @@ func main() {
 			os.Exit(2)
 		}
 	}
-	if err := runServe(); err != nil {
+	restart, err := runServe()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "serve:", err)
 		os.Exit(1)
+	}
+	if restart {
+		// A staged restore is applied at the next startup, and that startup is
+		// now: the process replaces its own image in place so the PID — the one
+		// deploy.sh records and docker's restart policy watches — never changes.
+		// Every component was stopped by runServe's defers before we got here.
+		if err := syscall.Exec(os.Args[0], os.Args, os.Environ()); err != nil {
+			fmt.Fprintln(os.Stderr, "serve: restart:", err)
+			os.Exit(1)
+		}
 	}
 }
 
@@ -78,10 +89,13 @@ func runMigrate() error {
 	return infsq.Migrate(db)
 }
 
-func runServe() error {
+// runServe starts the server and blocks until it is asked to stop. The
+// restart result is true when a restore was staged and the process should
+// replace itself to apply it (see main); every other exit path reports false.
+func runServe() (restart bool, err error) {
 	cfg, err := config.Load()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	// The deployment's fallback URLs for tts.url / language.url (the container
@@ -91,23 +105,35 @@ func runServe() error {
 
 	logger, logClose, err := setupLogger(cfg)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer logClose()
 
 	for _, sub := range []string{"", "secrets", "logs"} {
 		if err := os.MkdirAll(filepath.Join(cfg.DataDir, sub), 0o755); err != nil {
-			return err
+			return false, err
 		}
 	}
 
-	db, err := infsq.Open(filepath.Join(cfg.DataDir, "subrewind.db"))
+	// A staged restore is applied before the database is opened: the swap is a
+	// rename of the file, which only works while nothing holds it. A failure
+	// here that survives the automatic rollback refuses startup — booting into
+	// an empty database would silently look like data loss.
+	dbPath := filepath.Join(cfg.DataDir, "subrewind.db")
+	backupStore := infsq.NewBackupStore(dbPath)
+	backupStore.SetLogger(logger)
+	if err := backupStore.Apply(cfg.DataDir); err != nil {
+		logger.Error("pending restore could not be applied", "err", err)
+		return false, err
+	}
+
+	db, err := infsq.Open(dbPath)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() { _ = db.Close() }()
 	if err := infsq.Migrate(db); err != nil {
-		return err
+		return false, err
 	}
 
 	// The language service (Python + spaCy subprocess) must not block startup: when it fails
@@ -135,7 +161,7 @@ func runServe() error {
 
 	secret, err := infauth.LoadOrCreateSecret(cfg.DataDir)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	repos := &application.Repos{
@@ -195,7 +221,7 @@ func runServe() error {
 	if err := app.SetPlayback(filepath.Join(cfg.DataDir, "streams"),
 		infmedia.NewStreamer(cfg.FFmpeg, hwAccel, cfg.HWAccelDevice).WithProbe(cfg.FFprobe),
 		cfg.StreamIdleTimeout, cfg.StreamMaxSessions, cfg.StreamReadAheadSec); err != nil {
-		return err
+		return false, err
 	}
 	defer app.StreamSessions.Close()
 
@@ -232,7 +258,7 @@ func runServe() error {
 	if !cfg.AuthEnabled {
 		admin, err := app.Users.EnsureAdmin(context.Background())
 		if err != nil {
-			return err
+			return false, err
 		}
 		adminID = admin.ID
 		logger.Info("built-in admin ready", "id", admin.ID, "username", admin.Username)
@@ -249,9 +275,20 @@ func runServe() error {
 	// otherwise look up while serving the API only.
 	if cfg.WebDir != "" {
 		if err := server.SetWebDir(cfg.WebDir); err != nil {
-			return err
+			return false, err
 		}
 	}
+	// Backup / restore: the SQLite store is both exporter and restorer; the
+	// self-restart request below is what applies a staged restore. The applier
+	// ran at the top of runServe, before the database was opened.
+	app.SetBackup(backupStore, backupStore, cfg.DataDir, cfg.BackupMaxBytes)
+	restartCh := make(chan struct{}, 1)
+	server.SetBackupLimits(cfg.BackupMaxBytes, func() {
+		select {
+		case restartCh <- struct{}{}:
+		default:
+		}
+	})
 
 	mux := chi.NewRouter()
 	server.Register(mux)
@@ -263,19 +300,26 @@ func runServe() error {
 	}
 
 	// Graceful shutdown: SIGINT/SIGTERM stops accepting connections, then drains in-flight
-	// requests (10s cap). Serve returns as soon as the listener closes, so we also wait for
-	// Shutdown to finish (11s cap) or runServe returns mid-drain. The language service
-	// subprocess is stopped by the deferred langSvc.Stop().
+	// requests (10s cap). A staged restore takes the same path — the handler has
+	// already written its 202, Shutdown drains it, and runServe returns restart=true
+	// so main replaces the process image. Serve returns as soon as the listener closes,
+	// so we also wait for Shutdown to finish (11s cap) or runServe returns mid-drain.
+	// The language service subprocess is stopped by the deferred langSvc.Stop().
 	listener, err := net.Listen("tcp", cfg.Addr)
 	if err != nil {
-		return err
+		return false, err
 	}
 	shutdownDone := make(chan struct{})
 	go func() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
-		<-sig
-		logger.Info("shutting down: stop accepting new connections")
+		select {
+		case <-sig:
+			logger.Info("shutting down: stop accepting new connections")
+		case <-restartCh:
+			restart = true
+			logger.Info("restore staged: restarting to apply it")
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(ctx); err != nil {
@@ -298,14 +342,14 @@ func runServe() error {
 	}
 	logger.Info("subrewind listening", attrs...)
 	if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
-		return err
+		return false, err
 	}
 	select {
 	case <-shutdownDone:
 	case <-time.After(11 * time.Second):
 		logger.Warn("shutdown wait timed out")
 	}
-	return nil
+	return restart, nil
 }
 
 // logRetentionDays is how many days of log files are kept: today and the six

@@ -218,6 +218,15 @@ func (r *JobRepository) ListInterrupted(ctx domain.Context) ([]indexing.Job, err
 	return out, rows.Err()
 }
 
+// CountActiveAcrossOwners counts the queued / running jobs of every owner.
+// The restore guard is global — a restore replaces every owner's data — so
+// unlike CountActive it takes no owner.
+func (r *JobRepository) CountActiveAcrossOwners(ctx domain.Context) (int64, error) {
+	var n int64
+	err := conn(ctx, r.db).QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE state IN ('queued','running')`).Scan(&n)
+	return n, err
+}
+
 func scanJob(row interface{ Scan(...any) error }) (*indexing.Job, error) {
 	var j indexing.Job
 	var scope, detail, jobErr, started, finished sql.NullString

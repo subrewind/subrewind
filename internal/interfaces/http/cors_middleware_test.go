@@ -106,7 +106,7 @@ func TestCORSPreflightIsAnswered(t *testing.T) {
 	if got := h.Get("Access-Control-Allow-Credentials"); got != "true" {
 		t.Errorf("Allow-Credentials = %q", got)
 	}
-	if got := h.Get("Access-Control-Allow-Methods"); got != "GET, POST, PATCH, DELETE, OPTIONS" {
+	if got := h.Get("Access-Control-Allow-Methods"); got != "GET, POST, PATCH, PUT, DELETE, OPTIONS" {
 		t.Errorf("Allow-Methods = %q", got)
 	}
 	// The requester's declared headers are echoed with their casing preserved;

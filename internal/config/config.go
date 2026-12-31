@@ -124,6 +124,12 @@ type Config struct {
 	// settings page would refuse to save back.
 	TTSURL      string
 	LanguageURL string
+	// BackupMaxBytes bounds the size of a backup archive accepted by
+	// PUT /backup (SUBREWIND_BACKUP_MAX_BYTES, a byte count; default 2 GiB).
+	// The upload is streamed to disk under the data directory, so the limit
+	// protects the disk rather than memory; a value that does not parse or is
+	// not positive is a startup error like every other variable.
+	BackupMaxBytes int64
 }
 
 // Load reads the configuration from the environment. A variable set to the
@@ -267,6 +273,14 @@ func Load() (*Config, error) {
 	c.LanguageURL = os.Getenv("SUBREWIND_LANGUAGE_URL")
 	if !settings.ValidServiceURL(c.LanguageURL) {
 		return nil, fmt.Errorf("SUBREWIND_LANGUAGE_URL: %q is not an http(s) URL (expected scheme://host[:port], or empty)", c.LanguageURL)
+	}
+	c.BackupMaxBytes = 2 << 30
+	if v := os.Getenv("SUBREWIND_BACKUP_MAX_BYTES"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 1<<20 {
+			return nil, fmt.Errorf("SUBREWIND_BACKUP_MAX_BYTES: %q (want a byte count of at least 1 MiB)", v)
+		}
+		c.BackupMaxBytes = n
 	}
 	return c, nil
 }
