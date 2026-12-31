@@ -70,9 +70,10 @@ func (s *Server) handleExtensionDownload(w http.ResponseWriter, r *http.Request)
 	}
 	w.Header().Set("ETag", etag)
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
-	// Content-Type is set explicitly: ServeContent would infer the same from
-	// the extension, but .zip is missing from the MIME table on some platforms,
-	// so the explicit value is the safer one.
+	// Content-Type is set explicitly: ServeContent infers the same from the
+	// extension (Go's built-in table maps .zip to application/zip and the
+	// sniffer knows the PK signature), but the explicit value does not depend
+	// on the host's MIME table at all.
 	w.Header().Set("Content-Type", "application/zip")
 	// The name is only used to infer the MIME type (already overridden above);
 	// a fixed name keeps the on-disk path out of the response headers.

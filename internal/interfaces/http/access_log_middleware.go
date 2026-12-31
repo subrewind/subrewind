@@ -166,7 +166,8 @@ func (s *Server) logAccess(r *http.Request, rec *statusRecorder, id string, reqB
 // isMediaPath reports whether p addresses media data rather than a business
 // operation: the original file stream, the three HLS session files, the
 // extension package (a zip, like the others a binary body no log line can
-// describe) and the web client's hashed static assets (one page load fetches
+// describe — both the API download and the copy the web client ships under
+// /downloads) and the web client's hashed static assets (one page load fetches
 // dozens; their volume would bury the business calls, and a file server's
 // failures are not diagnosable from a log line anyway). POST /videos/{id}/play
 // is a business call — it issues a ticket and answers JSON — and stays in the
@@ -176,6 +177,9 @@ func isMediaPath(p string) bool {
 		return true
 	}
 	if strings.HasPrefix(p, "/assets/") {
+		return true
+	}
+	if strings.HasPrefix(p, "/downloads/") {
 		return true
 	}
 	if !strings.HasPrefix(p, "/api/v1/videos/") {
